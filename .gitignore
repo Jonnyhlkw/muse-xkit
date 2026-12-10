@@ -7,3 +7,9 @@ creds*
 *secret*
 *token*
 .DS_Store
+cover/*.finalize*.json
+
+# internal work files, not part of the public repo
+cover/
+ACCEPTANCE-*.md
+MERGE-REPORT-*.md

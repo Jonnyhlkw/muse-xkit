@@ -7,9 +7,9 @@
 
 让你的 AI Agent 免费读 X：不用 X API 密钥、不用账号 cookie。读帖全文、看评论、扒账号时间线、关键词搜索，一条命令一个入口；每条能力背后是多通道回退链（FxEmbed、Nitter 公开实例、本地 SearXNG、RSSHub、浏览器兜底），哪条通道死了自动落下一条，status 命令一键看全部通道死活。
 
-**English summary:** xkit gives an AI agent free, read-only access to X (Twitter) without an X API key and without account cookies. Read posts, read comments, scrape timelines, and search X through one CLI; every capability sits on a fallback chain of public channels (FxEmbed, public Nitter instances, local SearXNG, RSSHub), so when one channel dies the next one takes over. A `status` command probes every channel at once. Python 3 standard library only — no dependencies.
+**English summary:** xkit gives an AI agent free, read-only access to X (Twitter) without an X API key and without account cookies. Read posts, read comments, scrape timelines, search X, track X trending topics and keyword velocity, and pull Chinese-platform hot lists through one CLI; every capability sits on a fallback chain of public channels (FxEmbed, public Nitter instances, local SearXNG, RSSHub), so when one channel dies the next one takes over. A `status` command probes every channel at once. Python 3 standard library only — no dependencies.
 
-## 五条命令
+## 八条命令
 
 ```bash
 python3 scripts/xkit.py status                                  # 通道健康矩阵
@@ -17,6 +17,9 @@ python3 scripts/xkit.py read <x.com 帖子链接>                    # 读帖全
 python3 scripts/xkit.py comments <链接> [--count 20] [--pages 5] # 读评论（分页全量）
 python3 scripts/xkit.py scrape <handle> [--count 20] [--json]   # 扒账号时间线
 python3 scripts/xkit.py search "<关键词>" [--count 10]           # 关键词搜索
+python3 scripts/xkit.py trends [--region japan] [--count 20]    # X 趋势榜（带排名涨跌）
+python3 scripts/xkit.py hot [weibo|zhihu|douyin|...]            # 中文平台热榜
+python3 scripts/xkit.py watch <关键词...> [--count 20]           # 关键词涨速跟踪
 ```
 
 每条命令末尾打印 `[xkit] channel=... elapsed=...`，告诉你这次实际走的哪条通道、花了多久。
@@ -28,7 +31,10 @@ python3 scripts/xkit.py search "<关键词>" [--count 10]           # 关键词�
 | read 读帖 | FxEmbed v2 status → FxEmbed v1 → 可选 syndication 助手 → 浏览器兜底 |
 | comments 读评论 | FxEmbed /2/conversation（cursor 分页）→ 浏览器兜底 |
 | scrape 扒时间线 | FxEmbed statuses（with_replies=1，分页）→ 可选 RSSHub → 报错说清 |
-| search 搜索 | Nitter 公开实例（真 X 搜索）→ 可选本地 SearXNG site:x.com → FxEmbed search → 可选 Grok x_search → 可选 Weir → 网页搜索兜底 |
+| search 搜索 | Nitter 公开实例（真 X 搜索）∥ 本地 SearXNG site:x.com 两腿并行（Nitter 全词命中优先保新鲜度，SearXNG 优先于部分命中，6 秒宽限）→ FxEmbed search → 可选 Grok x_search → 可选 Weir → 网页搜索兜底。Nitter 腿带健康探针+缓存+查询分解+分页；SearXNG 腿自动发现本地实例（可自启）、查询语言自动检测（中/英/日/韩/西实测全通） |
+| trends 趋势榜 | FxEmbed /2/trends（全球榜）→ trends24.in 国家页（`--region <slug>`，带发帖量）；每次运行快照存入状态文件，输出 ▲/▼/NEW 与掉榜名单 |
+| hot 热榜 | newsnow 公开接口（微博/知乎/B站热搜/抖音/头条/百度） |
+| watch 涨速跟踪 | 复用免费搜索链测每词帖子量+互动量，与状态文件里的滚动基线（历史中位数）算倍数，判 new/RISING/steady/falling；状态默认 `~/.xkit_state.json`（`--state` 或 `XKIT_STATE` 可改），挂定时任务即持续跟踪 |
 
 ## Muse 安装
 
@@ -50,7 +56,7 @@ python3 ~/workspace/custom-skills/muse-xkit/scripts/xkit.py status
 
 **可选通道启用（不设不影响免费通道）：**
 
-- **SearXNG 搜索**：自托管 SearXNG 并开启 JSON 输出，设 `XKIT_SEARXNG_URL=http://127.0.0.1:8888`。索引口径、非实时，作搜索第二路。
+- **SearXNG 搜索**：自托管 SearXNG 并开启 JSON 输出，设 `XKIT_SEARXNG_URL=http://127.0.0.1:8888`（不设时会自动探测本机 127.0.0.1:8888，`XKIT_SEARXNG_START_CMD` 可指向你的启动脚本、进程不在时自动拉起一次，`XKIT_SEARXNG_AUTOSTART=0` 关闭自启）。索引口径、非实时，与 Nitter 并行作搜索双腿之一；引擎组建议 duckduckgo,mojeek,startpage,bing,yahoo，出口走 Tor socks5h 时多地区覆盖最好。
 - **RSSHub 回退**：自托管 RSSHub，设 `XKIT_RSSHUB_URL=http://127.0.0.1:1200`，scrape 主通道失败时自动落它。
 - **Grok x_search**：装 Grok CLI 并登录即可自动探测启用，耗你自己的 Grok 订阅池；免费通道全灭时才轮到它。
 - **Weir x-search**：自备 Weir CLI 与积分，设 `XKIT_WEIR_CMD=<路径>`，同样垫后兜底。
@@ -72,7 +78,9 @@ python3 scripts/xkit.py read https://x.com/jack/status/20
 
 | 环境变量 | 作用 |
 |---|---|
-| `XKIT_SEARXNG_URL` | 本地 SearXNG 地址（需开启 JSON 输出），启用 SearXNG 搜索 |
+| `XKIT_SEARXNG_URL` | 本地 SearXNG 地址（需开启 JSON 输出），启用 SearXNG 搜索（不设则自动探测 127.0.0.1:8888） |
+| `XKIT_SEARXNG_START_CMD` | SearXNG 启动脚本路径，进程不在时自动拉起一次（`XKIT_SEARXNG_AUTOSTART=0` 关闭） |
+| `XKIT_STATE` | trends/watch 状态文件路径（默认 `~/.xkit_state.json`） |
 | `XKIT_RSSHUB_URL` | RSSHub 地址，启用 scrape 的 RSSHub 回退 |
 | `XKIT_TOR_PROXY` | SOCKS5 代理（如 `127.0.0.1:9050`），直连失败时重试一次 |
 | `XKIT_NITTER_HOSTS` | 自定义 Nitter 实例表（逗号分隔），覆盖内置轮换表 |
@@ -81,11 +89,11 @@ python3 scripts/xkit.py read https://x.com/jack/status/20
 
 Grok 通道自动探测：本机装了 Grok CLI 且已登录时才启用，耗你自己的 Grok 订阅池。
 
-## 通道事实（2026-12-10 实测）
+## 通道事实（2026-12-11 实测）
 
 - **FxEmbed** statuses 必须带 `with_replies=1`，不带上游 404；偶有瞬时 404，xkit 已加一次重试。FxEmbed search 上游曾 503「API limitations」，时好时坏，排在免费链第三位。
-- **Nitter** 公开实例免登录真 X 搜索（Top 口径）。上游 zedeus/nitter 已于 2026-10-09 归档（X 法务函），社区实例月月翻牌，视为临时通道；实例全灭时自动落 SearXNG。`since:` 等高级算子实测返回 0，只用普通关键词。实例表可用 `XKIT_NITTER_HOSTS` 更新。
-- **SearXNG** site:x.com 是搜索引擎索引口径、非实时，适合话题摸底和找帖，再用 `read` 深挖。
+- **Nitter** 公开实例免登录真 X 搜索。上游 zedeus/nitter 已于 2026-10-09 归档（X 法务函），社区实例月月翻牌，视为临时通道。X 的访客索引对多词/算子查询大量返回空（单词与中韩查询直通），xkit 因此做查询分解（拆词查、按词覆盖打分、全词命中才算数）+ 健康探针缓存 + cursor 分页；实例表可用 `XKIT_NITTER_HOSTS` 更新。
+- **SearXNG** site:x.com 是搜索引擎索引口径、非实时，适合话题摸底和找帖，再用 `read` 深挖。查询语言自动检测（假名→日、谚文→韩、汉字→中、西语词表→西）是多地区覆盖的开关：2026-12-11 五语实测中/英/日/韩/西全部出真帖（7–9 秒），旧串行链只有中文通。
 - **X guest-token 搜索已死**：guest token 能激活，但搜索端点全 404，游客搜索被 X 上游封死，不作通道。
 - 需账号 cookie 的工具（twscrape、twikit、RSSHub keyword 路由）一律不用——免登录是本项目的硬规矩。
 
@@ -97,7 +105,17 @@ Grok 通道自动探测：本机装了 Grok CLI 且已登录时才启用，耗�
 
 ## 给 AI Agent 用
 
-本仓自带 `SKILL.md`（含 name + description frontmatter），克隆到 Muse 的 `~/workspace/custom-skills/muse-xkit` 即可被识别为技能（Muse 实测可用）；Agent 读 SKILL.md 后按路由规则调用五条命令。
+本仓自带 `SKILL.md`（含 name + description frontmatter），克隆到 Muse 的 `~/workspace/custom-skills/muse-xkit` 即可被识别为技能（Muse 实测可用）；Agent 读 SKILL.md 后按路由规则调用八条命令。
+
+## 安全说明
+
+本项目经语义级安全审计（单元审查+独立复核）并逐轮修复，当前防护：
+
+- 重定向只允许 https 且同主机，请求发出前校验（防 SSRF 拐带内网）。
+- 响应体 5MB 上限 + 全程时限（子进程抓取，慢滴响应会被杀掉）。
+- 服务器返回的字段全部净化：帖子正文与通道透传输出用 `<untrusted_post>` 标记为不可信数据，标记本身防逃逸；账号名、帖子 ID、媒体与结果 URL 均按格式校验后才打印。
+- Grok 搜索通道：查询词定界为字面文本，Grok 会话以工具黑名单（禁 shell/改文件/读文件/网页抓取等）+ 默认权限模式运行。残余风险：黑名单无法覆盖 Grok CLI 未来新增的工具，若你的 Grok 会话挂了 MCP 工具，注入的查询理论上可能触及未列名工具——介意的话不要启用 Grok 通道（默认免费链不依赖它）。
+- trends/hot/watch 通道：目标主机写死（api.fxtwitter.com、trends24.in、newsnow.busiyi.world），region/platform 参数走白名单/格式校验，返回的标题、链接、数字全部净化与格式校验后才打印；状态文件只存趋势名与计数，原子写（临时文件+替换），损坏自动降级为空状态。
 
 ## 许可证
 
