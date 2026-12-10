@@ -1,5 +1,10 @@
 # muse-xkit — free, login-free X toolkit for Muse & AI agents
 
+![GitHub stars](https://img.shields.io/github/stars/Jonnyhlkw/muse-xkit?style=flat&logo=github)
+![GitHub forks](https://img.shields.io/github/forks/Jonnyhlkw/muse-xkit?style=flat&logo=github)
+![License](https://img.shields.io/github/license/Jonnyhlkw/muse-xkit?style=flat)
+![Python](https://img.shields.io/badge/Python-3%20stdlib%20only-blue?style=flat)
+
 让你的 AI Agent 免费读 X：不用 X API 密钥、不用账号 cookie。读帖全文、看评论、扒账号时间线、关键词搜索，一条命令一个入口；每条能力背后是多通道回退链（FxEmbed、Nitter 公开实例、本地 SearXNG、RSSHub、浏览器兜底），哪条通道死了自动落下一条，status 命令一键看全部通道死活。
 
 **English summary:** xkit gives an AI agent free, read-only access to X (Twitter) without an X API key and without account cookies. Read posts, read comments, scrape timelines, and search X through one CLI; every capability sits on a fallback chain of public channels (FxEmbed, public Nitter instances, local SearXNG, RSSHub), so when one channel dies the next one takes over. A `status` command probes every channel at once. Python 3 standard library only — no dependencies.
