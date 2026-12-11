@@ -5,8 +5,6 @@
 ![License](https://img.shields.io/github/license/Jonnyhlkw/muse-xkit?style=flat)
 ![Python](https://img.shields.io/badge/Python-3%20stdlib%20only-blue?style=flat)
 
-> 原作者：[@Jonnyhlkw](https://x.com/Jonnyhlkw)（X）
-
 让你的 AI Agent 免费读 X：不用 X API 密钥、不用账号 cookie。读帖全文、看评论、扒账号时间线、关键词搜索，一条命令一个入口；每条能力背后是多通道回退链（FxEmbed、Nitter 公开实例、本地 SearXNG、Exa 语义索引、RSSHub、浏览器兜底），哪条通道死了自动落下一条，status 命令一键看全部通道死活。
 
 **English summary:** xkit gives an AI agent free, read-only access to X (Twitter) without an X API key and without account cookies. Read posts, read comments, scrape timelines, search X, track X trending topics and keyword velocity, and pull Chinese-platform hot lists through one CLI; every capability sits on a fallback chain of public channels (FxEmbed, public Nitter instances, local SearXNG, Exa semantic index, RSSHub), so when one channel dies the next one takes over. A `status` command probes every channel at once. Python 3 standard library only — no dependencies.
@@ -143,3 +141,9 @@ Grok 通道自动探测：本机装了 Grok CLI 且已登录时才启用，耗�
 ## 许可证
 
 MIT。通道均为第三方公开服务（FxEmbed、Nitter 实例、SearXNG、RSSHub），可用性随上游变化；请遵守各服务与 X 的条款，仅用于读取公开内容。
+
+---
+
+## 作者
+
+**原作者：[@Jonnyhlkw](https://x.com/Jonnyhlkw)（X）**
