@@ -31,7 +31,7 @@ python3 scripts/xkit.py watch <关键词...> [--count 20]           # 关键词�
 | read 读帖 | FxEmbed v2 status → FxEmbed v1 → 可选 syndication 助手 → 浏览器兜底 |
 | comments 读评论 | FxEmbed /2/conversation（cursor 分页）→ 浏览器兜底 |
 | scrape 扒时间线 | FxEmbed statuses（with_replies=1，分页）→ 可选 RSSHub → 报错说清 |
-| search 搜索 | 六腿并行合并（v2.3）：Nitter 公开实例（真 X 搜索）∥ 本地 SearXNG site:x.com ∥ DuckDuckGo html 直连 site:x.com（经 Tor）∥ Tavily 免 Key 搜索 API（keyless 头）∥ You.com 免 Key MCP 搜索（/mcp/free）∥ Exa 托管 MCP 语义索引腿；按优先级桶 [Nitter 全词命中] > [SearXNG] > [DDG] > [Tavily] > [You] > [Exa] > [Nitter 部分命中] 合并去重，上限 3*count+10 → FxEmbed search → 可选 Grok x_search → 可选 Weir → 网页搜索兜底。Nitter 腿带池子自刷新+健康探针+缓存+查询分解+分页；SearXNG 腿自动发现本地实例（可自启）、查询语言自动检测（中/英/日/韩/西实测全通）；DDG、Tavily、You、Exa 四腿零配置可用（见下） |
+| search 搜索 | 七腿并行合并（v2.3）：Nitter 公开实例（真 X 搜索）∥ 本地 SearXNG site:x.com ∥ DuckDuckGo html 直连 site:x.com（经 Tor）∥ Startpage 直连 site:x.com（经 Tor，Anubis PoW 本地解）∥ Tavily 免 Key 搜索 API（keyless 头）∥ You.com 免 Key MCP 搜索（/mcp/free）∥ Exa 托管 MCP 语义索引腿；按优先级桶 [Nitter 全词命中] > [SearXNG] > [DDG] > [Startpage] > [Tavily] > [You] > [Exa] > [Nitter 部分命中] 合并去重，上限 3*count+10 → FxEmbed search → 可选 Grok x_search → 可选 Weir → 网页搜索兜底。Nitter 腿带池子自刷新+健康探针+缓存+查询分解+分页；SearXNG 腿自动发现本地实例（可自启）、查询语言自动检测（中/英/日/韩/西实测全通）；DDG、Startpage、Tavily、You、Exa 五腿零配置可用（见下） |
 | trends 趋势榜 | FxEmbed /2/trends（全球榜）→ trends24.in 国家页（`--region <slug>`，带发帖量）→ getdaytrends.com 备腿（trends24 失败/条数不足时落，量为 K 级约数）；每次运行快照存入状态文件，输出 ▲/▼/NEW 与掉榜名单 |
 | hot 热榜 | newsnow 公开接口（微博/知乎/B站热搜/抖音/头条/百度） |
 | watch 涨速跟踪 | 复用免费搜索链测每词帖子量+互动量，与状态文件里的滚动基线（历史中位数）算倍数，判 new/RISING/steady/falling；状态默认 `~/.xkit_state.json`（`--state` 或 `XKIT_STATE` 可改），挂定时任务即持续跟踪 |
@@ -56,9 +56,10 @@ python3 ~/workspace/custom-skills/muse-xkit/scripts/xkit.py status
 
 **可选通道启用（不设不影响免费通道）：**
 
-- **SearXNG 搜索**：自托管 SearXNG 并开启 JSON 输出，设 `XKIT_SEARXNG_URL=http://127.0.0.1:8888`（不设时会自动探测本机 127.0.0.1:8888，`XKIT_SEARXNG_START_CMD` 可指向你的启动脚本、进程不在时自动拉起一次，`XKIT_SEARXNG_AUTOSTART=0` 关闭自启）。索引口径、非实时，与 Nitter、DDG、Tavily、You、Exa 并行作搜索六腿之一；引擎组建议 duckduckgo,mojeek,startpage,bing,yahoo，出口走 Tor socks5h 时多地区覆盖最好。
+- **SearXNG 搜索**：自托管 SearXNG 并开启 JSON 输出，设 `XKIT_SEARXNG_URL=http://127.0.0.1:8888`（不设时会自动探测本机 127.0.0.1:8888，`XKIT_SEARXNG_START_CMD` 可指向你的启动脚本、进程不在时自动拉起一次，`XKIT_SEARXNG_AUTOSTART=0` 关闭自启）。索引口径、非实时，与 Nitter、DDG、Startpage、Tavily、You、Exa 并行作搜索七腿之一；引擎组建议 duckduckgo,mojeek,bing,yahoo（startpage 引擎已被其反爬打死，该索引由 Startpage 直连腿覆盖），出口走 Tor socks5h 时多地区覆盖最好。
 - **Exa 语义索引腿（v2.1，默认开、零配置）**：走 Exa 官方托管 MCP（`https://mcp.exa.ai/mcp`），匿名即可用，不需要账号和 Key。Exa 索引里没有 x.com 本体，但有 Nitter 镜像站的 status 页，xkit 把镜像链接映射回 x.com 原帖。匿名按出口 IP 限流（连搜数次后 429），被限时该腿自动跳过、其余腿照常；注册免费 Key 后设 `XKIT_EXA_API_KEY` 可抬限流，`XKIT_EXA=0` 关闭该腿。英文/日文召回强，中文召回弱（镜像索引偏英文）。
 - **DuckDuckGo 直连腿（v2.2，默认开）**：`html.duckduckgo.com` 的 site:x.com 搜索经本机 Tor（socks5h 127.0.0.1:9050，`XKIT_DDG_TOR` 可改址）直连，不需要账号和 Key。bot 挑战（HTTP 202）时自动换随机 SOCKS 隔离凭据走新电路重试（≤4 次）。DDG 索引同时收 status 与 article 页、中文召回强，补 Exa 的中文短板；没有 Tor 时该腿自动跳过，`XKIT_DDG=0` 关闭。2026-12-11 实测（count=10）：免费额度 10→24 条、GTA VI Game of the Year 11→21 条、無料配布 10→16 条（与 v2.1 同会话对比，DDG 独有增量 4/5/2 条）。
+- **Startpage 直连腿（v2.3，默认开）**：`www.startpage.com` 的 site:x.com 搜索经本机 Tor（socks5h 127.0.0.1:9050，`XKIT_STARTPAGE_TOR` 可改址）直连，不需要账号和 Key。Startpage 用 Anubis proof-of-work 挑战挡门：xkit 本地解 sha256 前导零 PoW（difficulty=4 实测 7–124ms）后同 cookie jar/同电路过 pass-challenge，每查询独立解（cookie 复用会被再挑战）；部分 Tor 出口拿到 307→localhost 陷阱页时换电路重试 ≤3 次。结果为 x.com 直链（status+article 双收），条数不足时回放 Next 表单翻第 2 页。2026-12-11 实测独有增量（对其他六腿去重，count=10）：免费额度 +10、GTA VI Game of the Year +9、無料配布 +9——该索引其余腿够不着（SearXNG 的 startpage 引擎已被反爬打死）。挑战解析失败或难度异常直接跳腿。没有 Tor 时该腿自动跳过，`XKIT_STARTPAGE=0` 关闭。
 - **Nitter 池自刷新（v2.2）**：实例候选 = 内置表 ∪ status.d420.de 健康数据（预筛）∪ nitter wiki Public 表，两段式真探入池（GET / 过 bot 标记 + 真搜出结果才算可用），30 分钟至多刷一轮、连败两轮冷却 24h、拉取失败回退内置表。社区实例月月翻牌时池子自愈，不用改代码；`status` 的 nitter-pool 行报候选/可用数。`XKIT_NITTER_REFRESH=0` 关刷新，`XKIT_NITTER_HOSTS` 钉死名单。
 - **Tavily 免 Key 腿（v2.3，默认开）**：Tavily 搜索 API 带请求头 `X-Tavily-Access-Mode: keyless` 即可免注册免 Key 直调（共享体验通道、动态频控），`include_domains=["x.com"]` 出 status+article 页。经 Tor 随机电路出站，UA 用客户端标识（浏览器 UA 经 Tor 会被 WAF 判 403）；403 换电路重试 ≤3 次。索引腿里中文召回最强，补 Exa 的中文短板。2026-12-11 实测独有增量（对 v2.2 合并基线去重）：免费额度 +18 status+2 article、GTA VI +5、リメイク +10。`XKIT_TAVILY=0` 关闭，`XKIT_TAVILY_API_KEY` 可选切 keyed 调用。
 - **You.com 免 Key 腿（v2.3，默认开）**：You.com 托管 MCP 的免 Key 端点 `https://api.you.com/mcp/free`，`you-search` 带内联 `site:x.com` 过滤出 status+article 页。经 Tor 随机电路出站；免费档按出口 IP 限流，换电路重试 ≤3 次、channel 行标注 `you(429)`。索引腿里新鲜度最好。2026-12-11 实测独有增量：免费额度 +25、GTA VI +10、リメイク +18。`XKIT_YOU=0` 关闭。
@@ -94,6 +95,11 @@ python3 scripts/xkit.py read https://x.com/jack/status/20
 | `XKIT_TOR_PROXY` | SOCKS5 代理（如 `127.0.0.1:9050`），直连失败时重试一次 |
 | `XKIT_DDG` | DuckDuckGo html 直连腿开关（默认开、经 Tor，`=0` 关闭） |
 | `XKIT_DDG_TOR` | DDG 腿的 Tor SOCKS 地址（默认 `127.0.0.1:9050`） |
+| `XKIT_STARTPAGE` | Startpage 直连腿开关（默认开、经 Tor，`=0` 关闭） |
+| `XKIT_STARTPAGE_TOR` | Startpage 腿的 Tor SOCKS 地址（默认 `127.0.0.1:9050`） |
+| `XKIT_TAVILY` | Tavily 免 Key 腿开关（默认开，`=0` 关闭） |
+| `XKIT_TAVILY_API_KEY` | Tavily API Key（可选；不设走 keyless 免 Key 调用） |
+| `XKIT_YOU` | You.com 免 Key 腿开关（默认开，`=0` 关闭） |
 | `XKIT_NITTER_HOSTS` | 自定义 Nitter 实例表（逗号分隔），覆盖内置轮换表并钉死（池子不自动刷新） |
 | `XKIT_NITTER_REFRESH` | Nitter 池自动刷新开关（默认开，`=0` 关闭只用内置表） |
 | `XKIT_WEIR_CMD` | Weir CLI 路径（付费积分通道，自备） |

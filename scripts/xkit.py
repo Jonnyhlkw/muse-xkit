@@ -8,13 +8,15 @@ Four capabilities, each with a fixed primary channel + fallback chain:
   comments  FxEmbed /2/conversation (cursor paging, full reply list)
   scrape    FxEmbed /2/profile/<h>/statuses?with_replies=1 (cursor paging)
             -> optional RSSHub /twitter/user/<h> -> fail loud
-  search    Six legs in parallel, merged by priority, deduped:
+  search    Seven legs in parallel, merged by priority, deduped:
             Nitter public instances (free, no login; candidate pool
             self-refreshes from status.d420.de + the nitter wiki,
             two-stage admission: prefilter, then a real local search
             probe) || local SearXNG site:x.com (free, index-based)
             || DuckDuckGo html direct site:x.com via Tor (free,
-            index-based) || Tavily keyless search API (free, no key,
+            index-based) || Startpage direct site:x.com via Tor
+            (free, Anubis proof-of-work solved locally, index-based)
+            || Tavily keyless search API (free, no key,
             include_domains=x.com) || You.com keyless MCP search
             (free, no key) || Exa hosted MCP semantic index via
             Nitter-mirror status pages (free, anonymous rate limit)
@@ -70,6 +72,9 @@ Environment variables (all optional):
   XKIT_DDG            0 disables the DuckDuckGo html search leg
   XKIT_DDG_TOR        Tor SOCKS address for the DDG leg
                       (default: XKIT_TOR_PROXY or 127.0.0.1:9050)
+  XKIT_STARTPAGE      0 disables the Startpage direct search leg
+  XKIT_STARTPAGE_TOR  Tor SOCKS address for the Startpage leg
+                      (default: XKIT_TOR_PROXY or 127.0.0.1:9050)
   XKIT_EXA            0 disables the Exa search leg
   XKIT_EXA_API_KEY    Exa API key (lifts the anonymous rate limit)
   XKIT_TAVILY         0 disables the Tavily keyless search leg
@@ -80,12 +85,14 @@ Environment variables (all optional):
                       for exercising the getdaytrends fallback)
 """
 import argparse
+import hashlib
 import html as _html
 import json
 import os
 import re
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -1389,6 +1396,259 @@ def search_ddg(query, count):
     return [], "fail"
 
 
+# ---------------- Startpage direct leg (2026-12-11) ----------------
+# Direct www.startpage.com site:x.com search through Tor. Startpage
+# fronts results with an Anubis proof-of-work challenge (HTTP 200
+# challenge page carrying <script id="anubis_challenge">): solve
+# sha256(randomData+nonce) with `difficulty` leading zero hex digits
+# (difficulty 4 measured 30-124ms), then GET pass-challenge in the
+# same cookie jar, Tor circuit and UA. Measured 2026-12-11: page 1
+# carried 23/24 x.com status ids no other leg had and page 2 added 8
+# more, all unique — this index is not covered by the other legs,
+# and the local SearXNG startpage engine is bot-walled dead
+# (contributes 0), so the direct leg is what reaches it. Every query
+# solves its own PoW (cookie reuse measured re-challenged 3/3).
+# Some Tor exits instead get a 307-to-localhost trap page; the leg
+# retries on a fresh circuit (at most 3 attempts) like the DDG leg.
+# Results are direct x.com anchors (status + article); page 2 replays
+# the page-1 Next form's hidden fields. Index leg, not realtime.
+# Fail-closed: challenge parse failure or difficulty > 6 skips the
+# leg (pow-fail) instead of burning CPU. XKIT_STARTPAGE=0 disables.
+
+_SP_ANCHOR_RE = re.compile(
+    r'<a[^>]+href="(https://(?:x\.com|twitter\.com)/[^"]+)"[^>]*>(.*?)</a>', re.S)
+_SP_CHALLENGE_RE = re.compile(
+    r'<script id="anubis_challenge"[^>]*>(.*?)</script>', re.S)
+_SP_FORM_RE = re.compile(r"<form[^>]*>(.*?)</form>", re.S)
+_SP_INPUT_TAG_RE = re.compile(r"<input[^>]*>")
+_SP_NAME_RE = re.compile(r'name="([^"]+)"')
+_SP_VALUE_RE = re.compile(r'value="([^"]*)"')
+
+
+def _sp_tor_addr():
+    return (os.environ.get("XKIT_STARTPAGE_TOR") or TOR_PROXY or "127.0.0.1:9050")
+
+
+def _sp_fetch(url, jar, cred, timeout=15, post_fields=None):
+    """One Startpage fetch via Tor with a shared cookie jar.
+
+    Returns (http_code, body_str). The same SOCKS isolation cred is
+    reused across the challenge, pass and page-2 requests so they
+    ride one Tor circuit.
+    """
+    cmd = ["curl", "-s", "-L", "-m", str(timeout), "--proto", "=https",
+           "--max-filesize", str(MAX_BODY),
+           "--proxy", f"socks5h://{cred}:x@{_sp_tor_addr()}",
+           "-A", UA, "-b", jar, "-c", jar,
+           "-w", "\n%{http_code}"]
+    if post_fields is not None:
+        for k, v in post_fields:
+            cmd += ["--data-urlencode", f"{k}={v}"]
+    cmd.append(url)
+    try:
+        p = subprocess.run(cmd, capture_output=True, timeout=timeout + 10)
+    except Exception:
+        return 0, ""
+    body, _, code_s = p.stdout.rpartition(b"\n")
+    code = int(code_s) if code_s.strip().isdigit() else 0
+    return code, body.decode("utf-8", "replace")
+
+
+_SP_TITLE_ANCHOR_RE = re.compile(
+    r'<a[^>]*href="([^"]+)"[^>]*>\s*<h2 class="wgl-title[^"]*">(.*?)</h2>', re.S)
+_SP_DESC_RE = re.compile(r'class="description[^"]*"[^>]*>(.*?)</p>', re.S)
+_SP_HREF_RE = re.compile(r'href="(https://(?:x\.com|twitter\.com)/[^"]+)"')
+
+
+def _sp_parse(html_text, count, seen=None):
+    """Parse Startpage results into xkit post dicts (status + article).
+
+    Each result carries several anchors to the same URL (favicon,
+    site title, display URL, title) plus an <h2 class="wgl-title">
+    and <p class="description">. Title anchors with a direct x.com
+    href pair title+snippet with their status id; the first result
+    sometimes routes its title anchor through a /clev redirector
+    while its direct hrefs follow, so orphan title/snippet pairs are
+    attached to the next uncovered direct href in document order.
+    """
+    posts = []
+    seen = seen if seen is not None else set()
+    clean = re.sub(r"<(style|script)[^>]*>.*?</\1>", " ", html_text, flags=re.S)
+
+    def _sid_of(href):
+        m = _DDG_STATUS_RE.search(href) or _DDG_ARTICLE_RE.search(href)
+        return m.group(2) if m else None
+
+    titled = {}   # sid -> (title, snippet)
+    orphans = []  # (pos, title, snippet) from redirector title anchors
+    for m in _SP_TITLE_ANCHOR_RE.finditer(clean):
+        href = _html.unescape(m.group(1))
+        title = _strip_html(_html.unescape(m.group(2)))
+        m_desc = _SP_DESC_RE.search(clean[m.end():m.end() + 3000])
+        snippet = _strip_html(_html.unescape(m_desc.group(1))) if m_desc else ""
+        sid = _sid_of(href)
+        if sid:
+            titled.setdefault(sid, (title, snippet))
+        else:
+            orphans.append((m.start(), title, snippet))
+
+    for m in _SP_HREF_RE.finditer(clean):
+        href = _html.unescape(m.group(1))
+        kind = "status"
+        mm = _DDG_STATUS_RE.search(href)
+        if not mm:
+            mm = _DDG_ARTICLE_RE.search(href)
+            kind = "article"
+        if not mm:
+            continue  # profiles, hashtags, non-X results: drop
+        handle, sid = mm.group(1), mm.group(2)
+        if handle.lower() in _DDG_RESERVED or sid in seen:
+            continue
+        if not re.fullmatch(r"[A-Za-z0-9_]{1,15}", handle):
+            continue
+        seen.add(sid)
+        title, snippet = titled.get(sid, ("", ""))
+        if not title and not snippet and orphans and orphans[0][0] < m.start():
+            _, title, snippet = orphans.pop(0)
+        text = snippet or title
+        if title and snippet and title[:40] not in snippet:
+            text = title + " — " + snippet
+        posts.append({
+            "handle": handle,
+            "id": sid,
+            "date": "",
+            "text": text[:280],
+            "stats": {},
+            "url": f"https://x.com/{handle}/{kind}/{sid}",
+            "engine": "startpage",
+        })
+        if len(posts) >= count:
+            break
+    return posts
+
+
+def _sp_next_fields(html_text):
+    """Hidden fields of the Next-page form, with page forced to 2."""
+    for form in _SP_FORM_RE.findall(html_text):
+        fields = []
+        has_page = False
+        for tag in _SP_INPUT_TAG_RE.findall(form):
+            m_name = _SP_NAME_RE.search(tag)
+            if not m_name:
+                continue
+            m_val = _SP_VALUE_RE.search(tag)
+            name = m_name.group(1)
+            fields.append((name, _html.unescape(m_val.group(1)) if m_val else ""))
+            if name == "page":
+                has_page = True
+        if has_page:
+            return [(k, "2" if k == "page" else v) for k, v in fields]
+    return None
+
+
+def search_startpage(query, count):
+    """Startpage direct leg (Anubis PoW). Returns (posts, status).
+
+    status: ok / empty / pow-fail / fail / off. Never raises; a
+    failed challenge or fetch returns no posts and the caller names
+    it in the channel line. At most 2 result pages; page 2 is only
+    fetched while the leg still needs posts to reach `count`.
+    """
+    if os.environ.get("XKIT_STARTPAGE", "1") == "0":
+        return [], "off"
+    q = "site:x.com " + query
+    search_url = ("https://www.startpage.com/sp/search?"
+                  + urllib.parse.urlencode({"query": q}))
+    cred = os.urandom(4).hex()
+    jar = None
+    try:
+        fd, jar = tempfile.mkstemp(prefix="xkit-sp-", suffix=".jar")
+        os.close(fd)
+        # Some Tor exits get a 307-to-localhost trap instead of the
+        # Anubis challenge (measured 2026-12-11); a fresh circuit
+        # lands on a challenge-serving exit. At most 3 attempts; the
+        # pass and page-2 requests reuse the winning jar + circuit.
+        code, text = 0, ""
+        for attempt in range(3):
+            if attempt:
+                cred = os.urandom(4).hex()
+                with open(jar, "w"):
+                    pass  # fresh circuit gets a fresh cookie jar
+            code, text = _sp_fetch(search_url, jar, cred)
+            if code == 200 and text:
+                break
+            print(f"[xkit] startpage: attempt {attempt + 1} http={code}",
+                  file=sys.stderr)
+        if code != 200 or not text:
+            print("[xkit] startpage: initial fetch failed, leg skipped",
+                  file=sys.stderr)
+            return [], "fail"
+        if "anubis_challenge" in text:
+            m = _SP_CHALLENGE_RE.search(text)
+            try:
+                ch = json.loads(m.group(1)) if m else None
+                difficulty = int(ch["rules"]["difficulty"])
+                cid = ch["challenge"]["id"]
+                random_data = ch["challenge"]["randomData"]
+            except Exception:
+                print("[xkit] startpage: challenge parse failed, leg skipped",
+                      file=sys.stderr)
+                return [], "pow-fail"
+            if difficulty < 0 or difficulty > 6:
+                print(f"[xkit] startpage: difficulty={difficulty} out of "
+                      "range, leg skipped", file=sys.stderr)
+                return [], "pow-fail"
+            t_pow = time.time()
+            nonce = 0
+            prefix = "0" * difficulty
+            digest = ""
+            while True:
+                digest = hashlib.sha256(
+                    (random_data + str(nonce)).encode()).hexdigest()
+                if digest.startswith(prefix):
+                    break
+                nonce += 1
+                if nonce % 200000 == 0 and time.time() - t_pow > 8:
+                    print("[xkit] startpage: PoW time budget exceeded, "
+                          "leg skipped", file=sys.stderr)
+                    return [], "pow-fail"
+            elapsed_ms = int((time.time() - t_pow) * 1000)
+            pass_url = ("https://www.startpage.com/.within.website/x/cmd/"
+                        "anubis/api/pass-challenge?"
+                        + urllib.parse.urlencode({
+                            "id": cid,
+                            "response": digest,
+                            "nonce": nonce,
+                            "redir": "/sp/search?" + urllib.parse.urlencode(
+                                {"query": q}),
+                            "elapsedTime": elapsed_ms,
+                        }))
+            code, text = _sp_fetch(pass_url, jar, cred)
+            if code != 200 or "anubis_challenge" in text:
+                print(f"[xkit] startpage: pass-challenge http={code}, "
+                      "leg skipped", file=sys.stderr)
+                return [], "pow-fail"
+        posts = _sp_parse(text, count)
+        if len(posts) < count:
+            fields = _sp_next_fields(text)
+            if fields:
+                code2, text2 = _sp_fetch("https://www.startpage.com/sp/search",
+                                         jar, cred, post_fields=fields)
+                if code2 == 200 and "anubis_challenge" not in text2:
+                    seen = {p["id"] for p in posts}
+                    posts += _sp_parse(text2, count - len(posts), seen)
+        return posts, ("ok" if posts else "empty")
+    except Exception as e:
+        print(f"[xkit] startpage: {str(e)[:120]}, leg skipped", file=sys.stderr)
+        return [], "fail"
+    finally:
+        if jar:
+            try:
+                os.unlink(jar)
+            except OSError:
+                pass
+
+
 # ---------------- Tavily keyless leg (2026-12-11) ----------------
 # Tavily's search API answers without any key when the request carries
 # the header "X-Tavily-Access-Mode: keyless" (shared trial channel,
@@ -1601,13 +1861,16 @@ def cmd_search(args):
     # only as late fallback.
     # 1) Nitter public instances (free, no login; real X top search)
     # Legs run in parallel (2026-12-11): Nitter full-match wins for
-    # freshness/stats; the index legs (SearXNG, DDG, Tavily, You, Exa)
-    # add coverage the guest index misses. Results merge by priority
-    # bucket [nitter-full] > [searxng] > [ddg] > [tavily] > [you] >
-    # [exa] > [nitter-partial] (Tavily/You above Exa: Tavily has the
-    # strongest Chinese recall, You surfaces fresher posts, Exa's
-    # mirror index recalls no Chinese status pages), deduped by
-    # status id, capped at 3*count+10 so index extras surface.
+    # freshness/stats; the index legs (SearXNG, DDG, Startpage,
+    # Tavily, You, Exa) add coverage the guest index misses. Results
+    # merge by priority bucket [nitter-full] > [searxng] > [ddg] >
+    # [startpage] > [tavily] > [you] > [exa] > [nitter-partial]
+    # (Startpage right after DDG: measured 23/24 unique ids on page 1
+    # and 8 more on page 2, an index no other leg reaches; Tavily/You
+    # above Exa: Tavily has the strongest Chinese recall, You
+    # surfaces fresher posts, Exa's mirror index recalls no Chinese
+    # status pages), deduped by status id, capped at 3*count+10 so
+    # index extras surface.
     import threading
     sx = {}
     sx_done = threading.Event()
@@ -1640,6 +1903,13 @@ def cmd_search(args):
         dd["posts"], dd["status"] = search_ddg(args.query, args.count)
         dd_done.set()
 
+    sp = {}
+    sp_done = threading.Event()
+
+    def _sp_leg():
+        sp["posts"], sp["status"] = search_startpage(args.query, args.count)
+        sp_done.set()
+
     tv = {}
     tv_done = threading.Event()
 
@@ -1658,15 +1928,18 @@ def cmd_search(args):
     threading.Thread(target=_nt_leg, daemon=True).start()
     threading.Thread(target=_ex_leg, daemon=True).start()
     threading.Thread(target=_dd_leg, daemon=True).start()
+    threading.Thread(target=_sp_leg, daemon=True).start()
     threading.Thread(target=_tv_leg, daemon=True).start()
     threading.Thread(target=_yu_leg, daemon=True).start()
     index_ready_at = None
     while time.time() - t0 < 80:
         if (nt_done.is_set() and sx_done.is_set() and ex_done.is_set()
-                and dd_done.is_set() and tv_done.is_set() and yu_done.is_set()):
+                and dd_done.is_set() and sp_done.is_set()
+                and tv_done.is_set() and yu_done.is_set()):
             break
         if (sx_done.is_set() and ex_done.is_set() and dd_done.is_set()
-                and tv_done.is_set() and yu_done.is_set()):
+                and sp_done.is_set() and tv_done.is_set()
+                and yu_done.is_set()):
             # Index legs settled; give Nitter a short grace to land a
             # full-match before answering from the index alone.
             if index_ready_at is None:
@@ -1690,6 +1963,13 @@ def cmd_search(args):
         leg_notes.append(f"ddg({dd['status']})")
     elif not dd_done.is_set():
         leg_notes.append("ddg(timeout)")
+    if sp.get("posts"):
+        buckets.append(sp["posts"])
+        leg_notes.append(f"startpage={len(sp['posts'])}")
+    elif sp.get("status") in ("pow-fail", "fail", "empty"):
+        leg_notes.append(f"startpage({sp['status']})")
+    elif not sp_done.is_set():
+        leg_notes.append("startpage(timeout)")
     if tv.get("posts"):
         buckets.append(tv["posts"])
         leg_notes.append(f"tavily={len(tv['posts'])}")
@@ -2073,6 +2353,9 @@ def _watch_measure(keyword, count):
     if not posts:
         posts, _ddg_status = search_ddg(keyword, count)
         via = "ddg" if posts else None
+    if not posts:
+        posts, _sp_status = search_startpage(keyword, count)
+        via = "startpage" if posts else None
     likes = 0
     for p in posts:
         st = p.get("stats") or {}
@@ -2171,6 +2454,12 @@ def cmd_status(args):
         posts, st = search_ddg("bitcoin", 3)
         return bool(posts), f"{len(posts)} x.com results via Tor" if posts else f"leg status={st}"
     probe("ddg-search", ddg_probe)
+    def sp_probe():
+        if os.environ.get("XKIT_STARTPAGE", "1") == "0":
+            return False, "disabled (XKIT_STARTPAGE=0)"
+        posts, st = search_startpage("bitcoin", 3)
+        return bool(posts), f"{len(posts)} x.com results via Tor (Anubis PoW)" if posts else f"leg status={st}"
+    probe("startpage-search", sp_probe)
     def tavily_probe():
         if os.environ.get("XKIT_TAVILY", "1") == "0":
             return False, "disabled (XKIT_TAVILY=0)"
