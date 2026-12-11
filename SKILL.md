@@ -16,7 +16,7 @@ git clone https://github.com/Jonnyhlkw/muse-xkit.git ~/workspace/custom-skills/m
 python3 ~/workspace/custom-skills/muse-xkit/scripts/xkit.py status   # 先看通道健康矩阵
 ```
 
-可选通道环境变量：`XKIT_SEARXNG_URL`（本地 SearXNG，需 JSON 输出；不设则自动探测 127.0.0.1:8888，`XKIT_SEARXNG_START_CMD` 指向启动脚本可自启、`XKIT_SEARXNG_AUTOSTART=0` 关闭）、`XKIT_EXA`（Exa 语义索引腿默认开，`=0` 关闭；`XKIT_EXA_API_KEY` 填免费 Key 抬匿名限流、`XKIT_EXA_MCP_URL` 换端点）、`XKIT_RSSHUB_URL`（RSSHub）、`XKIT_TOR_PROXY`（SOCKS5 重试）、`XKIT_NITTER_HOSTS`（自定义 Nitter 实例表）、`XKIT_STATE`（trends/watch 状态文件，默认 ~/.xkit_state.json）、`XKIT_WEIR_CMD` / `XKIT_SYNDICATION_CMD`（自备付费/助手通道）。不设就跳过，免费通道照常。
+可选通道环境变量：`XKIT_SEARXNG_URL`（本地 SearXNG，需 JSON 输出；不设则自动探测 127.0.0.1:8888，`XKIT_SEARXNG_START_CMD` 指向启动脚本可自启、`XKIT_SEARXNG_AUTOSTART=0` 关闭）、`XKIT_EXA`（Exa 语义索引腿默认开，`=0` 关闭；`XKIT_EXA_API_KEY` 填免费 Key 抬匿名限流、`XKIT_EXA_MCP_URL` 换端点）、`XKIT_DDG`（DuckDuckGo html 直连腿默认开、经 Tor，`=0` 关闭；`XKIT_DDG_TOR` 改 Tor SOCKS 地址，默认 127.0.0.1:9050）、`XKIT_RSSHUB_URL`（RSSHub）、`XKIT_TOR_PROXY`（SOCKS5 重试）、`XKIT_NITTER_HOSTS`（自定义 Nitter 实例表，钉死后池子不自动刷新）、`XKIT_NITTER_REFRESH`（`=0` 关 Nitter 池自动刷新）、`XKIT_STATE`（trends/watch 状态文件，默认 ~/.xkit_state.json）、`XKIT_WEIR_CMD` / `XKIT_SYNDICATION_CMD`（自备付费/助手通道）。不设就跳过，免费通道照常。
 
 ## 八条命令与回退链
 
@@ -36,8 +36,8 @@ python3 scripts/xkit.py watch <关键词...> [--count 20]          # 关键词�
 | read 读帖 | FxEmbed v2 status → FxEmbed v1 → 可选 syndication 助手 → 活浏览器兜底 |
 | comments 读评论 | FxEmbed /2/conversation（cursor 分页，可全量翻）→ 活浏览器兜底 |
 | scrape 扒时间线 | FxEmbed statuses?with_replies=1（分页，默认过滤回他人的回复）→ 可选 RSSHub /twitter/user → 报错说清 |
-| search 搜索 | 三腿并行合并：Nitter 公开实例（真 X 搜索，健康探针+查询分解+分页）∥ 本地 SearXNG site:x.com（语言自动检测）∥ Exa 托管 MCP 语义索引腿（经 Nitter 镜像 status 页召回，匿名限流）；按优先级桶合并去重 → FxEmbed /2/search → 可选 Grok x_search → 可选 Weir → 网页搜索 site:x.com 兜底 |
-| trends 趋势榜 | FxEmbed /2/trends 全球榜 → trends24.in 地区页（带发帖量）；每次运行快照入状态文件，输出 ▲/▼/NEW 与掉榜名单 |
+| search 搜索 | 四腿并行合并：Nitter 公开实例（真 X 搜索，池子自刷新+健康探针+查询分解+分页）∥ 本地 SearXNG site:x.com（语言自动检测）∥ DuckDuckGo html 直连 site:x.com（经 Tor，status+article 双收）∥ Exa 托管 MCP 语义索引腿（经 Nitter 镜像 status 页召回，匿名限流）；按优先级桶合并去重 → FxEmbed /2/search → 可选 Grok x_search → 可选 Weir → 网页搜索 site:x.com 兜底 |
+| trends 趋势榜 | FxEmbed /2/trends 全球榜 → trends24.in 地区页（带发帖量）→ getdaytrends.com 备腿（失败/条数不足时落，量为 K 级约数）；每次运行快照入状态文件，输出 ▲/▼/NEW 与掉榜名单 |
 | hot 热榜 | newsnow 公开接口（微博/知乎/B站热搜/抖音/头条/百度） |
 | watch 涨速 | 复用免费搜索链测帖子量+互动量，与滚动基线（历史中位数）算倍数判 new/RISING/steady/falling；挂定时任务即持续跟踪 |
 
@@ -54,7 +54,9 @@ python3 scripts/xkit.py watch <关键词...> [--count 20]          # 关键词�
 
 - FxEmbed statuses 必须带 `with_replies=1`，plain 调用上游 404；偶有瞬时 404 抖动，已加一次重试+回退。
 - FxEmbed search 上游曾 503「API limitations」，时好时坏，排在免费链第三位。
-- Nitter 公开实例免登录真 X 搜索；上游 zedeus/nitter 2026-10-09 已归档（X 法务函），社区实例月月翻牌、视为临时通道。X 访客索引对多词/算子查询大量返回空（单词与中韩直通）：xkit 做查询分解（拆词查、按词覆盖打分、全词命中才算 full-match）+ 健康探针缓存（30 分钟）+ cursor 分页。实例表可用 `XKIT_NITTER_HOSTS` 覆盖。
+- Nitter 公开实例免登录真 X 搜索；上游 zedeus/nitter 2026-10-09 已归档（X 法务函），社区实例月月翻牌、视为临时通道。X 访客索引对多词/算子查询大量返回空（单词与中韩直通）：xkit 做查询分解（拆词查、按词覆盖打分、全词命中才算 full-match）+ 健康探针缓存（30 分钟）+ cursor 分页。实例池自动刷新（v2.2）：候选 = 内置表 ∪ status.d420.de（points/recent_pings 预筛）∪ nitter wiki Public 表，两段式真探（GET / 过 bot 标记 + 真搜出 timeline 才算可用），每 30 分钟至多一轮、连败两轮冷却 24h，拉取失败回退内置表；`status` 的 nitter-pool 行如实报候选/可用数。实例表可用 `XKIT_NITTER_HOSTS` 钉死覆盖。
+- DuckDuckGo html 直连腿（v2.2）：html.duckduckgo.com 的 site:x.com 搜索经 Tor（socks5h）直连，bot 挑战（HTTP 202）时换随机 SOCKS 隔离凭据新电路重试（≤4 次）。DDG 索引同时收 status 与 article 页，中文召回强于 Exa 镜像索引；索引口径非实时。2026-12-11 实测独有增量：免费额度 +4（含 2 篇 article）、GTA VI Game of the Year +5、無料配布 +2。需要本机 Tor（127.0.0.1:9050），没有 Tor 时该腿自动跳过、`XKIT_DDG=0` 可关。
+- getdaytrends 趋势备腿（v2.2）：trends24 失败或条数不足时落 getdaytrends.com（全球 + 约 63 个国家页，region slug 与 trends24 通用），发帖量为 K 级约数、输出带 ~ 标注；与 trends24 同刻榜单一致（2026-12-11 实测日本/全球两榜）。
 - SearXNG site:x.com：引擎组 duckduckgo,mojeek,startpage,bing,yahoo 出 x.com 真帖，索引口径非实时；查询语言自动检测（假名→ja、谚文→ko、汉字→zh、西语词表→es）是多地区开关，韩/西不带语言参数为 0。本地实例自动发现（探 127.0.0.1:8888/healthz），可自启。2026-12-11 五语实测中/英/日/韩/西全通（7–9 秒/条），旧串行链仅中文通。
 - X guest-token 搜索已死（adaptive/GraphQL 搜索端点全 404），不作通道。
 - 需 X 账号 cookie 的工具（twscrape、twikit、RSSHub keyword 路由）与免登录规矩冲突，不用。

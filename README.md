@@ -31,8 +31,8 @@ python3 scripts/xkit.py watch <关键词...> [--count 20]           # 关键词�
 | read 读帖 | FxEmbed v2 status → FxEmbed v1 → 可选 syndication 助手 → 浏览器兜底 |
 | comments 读评论 | FxEmbed /2/conversation（cursor 分页）→ 浏览器兜底 |
 | scrape 扒时间线 | FxEmbed statuses（with_replies=1，分页）→ 可选 RSSHub → 报错说清 |
-| search 搜索 | 三腿并行合并（v2.1）：Nitter 公开实例（真 X 搜索）∥ 本地 SearXNG site:x.com ∥ Exa 托管 MCP 语义索引腿；按优先级桶 [Nitter 全词命中] > [SearXNG] > [Exa] > [Nitter 部分命中] 合并去重，上限 2*count+10 → FxEmbed search → 可选 Grok x_search → 可选 Weir → 网页搜索兜底。Nitter 腿带健康探针+缓存+查询分解+分页；SearXNG 腿自动发现本地实例（可自启）、查询语言自动检测（中/英/日/韩/西实测全通）；Exa 腿零配置匿名可用（见下） |
-| trends 趋势榜 | FxEmbed /2/trends（全球榜）→ trends24.in 国家页（`--region <slug>`，带发帖量）；每次运行快照存入状态文件，输出 ▲/▼/NEW 与掉榜名单 |
+| search 搜索 | 四腿并行合并（v2.2）：Nitter 公开实例（真 X 搜索）∥ 本地 SearXNG site:x.com ∥ DuckDuckGo html 直连 site:x.com（经 Tor）∥ Exa 托管 MCP 语义索引腿；按优先级桶 [Nitter 全词命中] > [SearXNG] > [DDG] > [Exa] > [Nitter 部分命中] 合并去重，上限 2*count+10 → FxEmbed search → 可选 Grok x_search → 可选 Weir → 网页搜索兜底。Nitter 腿带池子自刷新+健康探针+缓存+查询分解+分页；SearXNG 腿自动发现本地实例（可自启）、查询语言自动检测（中/英/日/韩/西实测全通）；DDG 腿与 Exa 腿零配置可用（见下） |
+| trends 趋势榜 | FxEmbed /2/trends（全球榜）→ trends24.in 国家页（`--region <slug>`，带发帖量）→ getdaytrends.com 备腿（trends24 失败/条数不足时落，量为 K 级约数）；每次运行快照存入状态文件，输出 ▲/▼/NEW 与掉榜名单 |
 | hot 热榜 | newsnow 公开接口（微博/知乎/B站热搜/抖音/头条/百度） |
 | watch 涨速跟踪 | 复用免费搜索链测每词帖子量+互动量，与状态文件里的滚动基线（历史中位数）算倍数，判 new/RISING/steady/falling；状态默认 `~/.xkit_state.json`（`--state` 或 `XKIT_STATE` 可改），挂定时任务即持续跟踪 |
 
@@ -56,8 +56,11 @@ python3 ~/workspace/custom-skills/muse-xkit/scripts/xkit.py status
 
 **可选通道启用（不设不影响免费通道）：**
 
-- **SearXNG 搜索**：自托管 SearXNG 并开启 JSON 输出，设 `XKIT_SEARXNG_URL=http://127.0.0.1:8888`（不设时会自动探测本机 127.0.0.1:8888，`XKIT_SEARXNG_START_CMD` 可指向你的启动脚本、进程不在时自动拉起一次，`XKIT_SEARXNG_AUTOSTART=0` 关闭自启）。索引口径、非实时，与 Nitter、Exa 并行作搜索三腿之一；引擎组建议 duckduckgo,mojeek,startpage,bing,yahoo，出口走 Tor socks5h 时多地区覆盖最好。
+- **SearXNG 搜索**：自托管 SearXNG 并开启 JSON 输出，设 `XKIT_SEARXNG_URL=http://127.0.0.1:8888`（不设时会自动探测本机 127.0.0.1:8888，`XKIT_SEARXNG_START_CMD` 可指向你的启动脚本、进程不在时自动拉起一次，`XKIT_SEARXNG_AUTOSTART=0` 关闭自启）。索引口径、非实时，与 Nitter、DDG、Exa 并行作搜索四腿之一；引擎组建议 duckduckgo,mojeek,startpage,bing,yahoo，出口走 Tor socks5h 时多地区覆盖最好。
 - **Exa 语义索引腿（v2.1，默认开、零配置）**：走 Exa 官方托管 MCP（`https://mcp.exa.ai/mcp`），匿名即可用，不需要账号和 Key。Exa 索引里没有 x.com 本体，但有 Nitter 镜像站的 status 页，xkit 把镜像链接映射回 x.com 原帖。匿名按出口 IP 限流（连搜数次后 429），被限时该腿自动跳过、其余腿照常；注册免费 Key 后设 `XKIT_EXA_API_KEY` 可抬限流，`XKIT_EXA=0` 关闭该腿。英文/日文召回强，中文召回弱（镜像索引偏英文）。
+- **DuckDuckGo 直连腿（v2.2，默认开）**：`html.duckduckgo.com` 的 site:x.com 搜索经本机 Tor（socks5h 127.0.0.1:9050，`XKIT_DDG_TOR` 可改址）直连，不需要账号和 Key。bot 挑战（HTTP 202）时自动换随机 SOCKS 隔离凭据走新电路重试（≤4 次）。DDG 索引同时收 status 与 article 页、中文召回强，补 Exa 的中文短板；没有 Tor 时该腿自动跳过，`XKIT_DDG=0` 关闭。2026-12-11 实测（count=10）：免费额度 10→24 条、GTA VI Game of the Year 11→21 条、無料配布 10→16 条（与 v2.1 同会话对比，DDG 独有增量 4/5/2 条）。
+- **Nitter 池自刷新（v2.2）**：实例候选 = 内置表 ∪ status.d420.de 健康数据（预筛）∪ nitter wiki Public 表，两段式真探入池（GET / 过 bot 标记 + 真搜出结果才算可用），30 分钟至多刷一轮、连败两轮冷却 24h、拉取失败回退内置表。社区实例月月翻牌时池子自愈，不用改代码；`status` 的 nitter-pool 行报候选/可用数。`XKIT_NITTER_REFRESH=0` 关刷新，`XKIT_NITTER_HOSTS` 钉死名单。
+- **getdaytrends 备腿（v2.2）**：trends24 失败或条数不足时自动落 getdaytrends.com（全球 + 约 63 国家页，`--region` slug 通用），发帖量为 K 级约数、输出带 ~ 标注。
 - **RSSHub 回退**：自托管 RSSHub，设 `XKIT_RSSHUB_URL=http://127.0.0.1:1200`，scrape 主通道失败时自动落它。
 - **Grok x_search**：装 Grok CLI 并登录即可自动探测启用，耗你自己的 Grok 订阅池；免费通道全灭时才轮到它。
 - **Weir x-search**：自备 Weir CLI 与积分，设 `XKIT_WEIR_CMD=<路径>`，同样垫后兜底。
@@ -87,7 +90,10 @@ python3 scripts/xkit.py read https://x.com/jack/status/20
 | `XKIT_STATE` | trends/watch 状态文件路径（默认 `~/.xkit_state.json`） |
 | `XKIT_RSSHUB_URL` | RSSHub 地址，启用 scrape 的 RSSHub 回退 |
 | `XKIT_TOR_PROXY` | SOCKS5 代理（如 `127.0.0.1:9050`），直连失败时重试一次 |
-| `XKIT_NITTER_HOSTS` | 自定义 Nitter 实例表（逗号分隔），覆盖内置轮换表 |
+| `XKIT_DDG` | DuckDuckGo html 直连腿开关（默认开、经 Tor，`=0` 关闭） |
+| `XKIT_DDG_TOR` | DDG 腿的 Tor SOCKS 地址（默认 `127.0.0.1:9050`） |
+| `XKIT_NITTER_HOSTS` | 自定义 Nitter 实例表（逗号分隔），覆盖内置轮换表并钉死（池子不自动刷新） |
+| `XKIT_NITTER_REFRESH` | Nitter 池自动刷新开关（默认开，`=0` 关闭只用内置表） |
 | `XKIT_WEIR_CMD` | Weir CLI 路径（付费积分通道，自备） |
 | `XKIT_SYNDICATION_CMD` | syndication 读帖助手路径（自备） |
 
@@ -98,7 +104,7 @@ Grok 通道自动探测：本机装了 Grok CLI 且已登录时才启用，耗�
 - **FxEmbed** statuses 必须带 `with_replies=1`，不带上游 404；偶有瞬时 404，xkit 已加一次重试。FxEmbed search 上游曾 503「API limitations」，时好时坏，排在免费链第三位。
 - **Nitter** 公开实例免登录真 X 搜索。上游 zedeus/nitter 已于 2026-10-09 归档（X 法务函），社区实例月月翻牌，视为临时通道。X 的访客索引对多词/算子查询大量返回空（单词与中韩查询直通），xkit 因此做查询分解（拆词查、按词覆盖打分、全词命中才算数）+ 健康探针缓存 + cursor 分页；实例表可用 `XKIT_NITTER_HOSTS` 更新。
 - **SearXNG** site:x.com 是搜索引擎索引口径、非实时，适合话题摸底和找帖，再用 `read` 深挖。查询语言自动检测（假名→日、谚文→韩、汉字→中、西语词表→西）是多地区覆盖的开关：2026-12-11 五语实测中/英/日/韩/西全部出真帖（7–9 秒），旧串行链只有中文通。
-- **Exa**（v2.1 并入）：托管 MCP 匿名可用。实测它的索引没有 x.com 本体（`site:x.com` 零命中），但收录 Nitter 镜像站的 `/<handle>/status/<id>` 页——xkit 用 objective 要求只回 status 页、解析后映射回 x.com 链接。2026-12-11 对比实测：`GTA VI` 搜索基线 2 条 → 三腿合并 23 条，其中 Exa 独有 10 条（含 RockstarGames、XBOX 官方帖）；`リメイク` 基线 6 条 → 20 条，Exa 独有 3 条以上；中文查询 Exa 召不回 status 页（镜像索引偏英文），中文仍靠 Nitter+SearXNG。匿名限流按出口 IP 计，连搜数次后 429，xkit 静默跳过该腿并在 channel 行标注 `exa(429)`。索引口径、非实时。
+- **Exa**（v2.1 并入）：托管 MCP 匿名可用。实测它的索引没有 x.com 本体（`site:x.com` 零命中），但收录 Nitter 镜像站的 `/<handle>/status/<id>` 页——xkit 用 objective 要求只回 status 页、解析后映射回 x.com 链接。2026-12-11 对比实测：`GTA VI` 搜索基线 2 条 → 三腿合并 23 条，其中 Exa 独有 10 条（含 RockstarGames、XBOX 官方帖）；`リメイク` 基线 6 条 → 20 条，Exa 独有 3 条以上；中文查询 Exa 召不回 status 页（镜像索引偏英文），中文靠 Nitter+SearXNG+DDG（v2.2 起 DDG 直连补中文召回，见上）。匿名限流按出口 IP 计，连搜数次后 429，xkit 静默跳过该腿并在 channel 行标注 `exa(429)`。索引口径、非实时。
 - **X guest-token 搜索已死**：guest token 能激活，但搜索端点全 404，游客搜索被 X 上游封死，不作通道。
 - 需账号 cookie 的工具（twscrape、twikit、RSSHub keyword 路由）一律不用——免登录是本项目的硬规矩。
 

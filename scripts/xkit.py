@@ -8,16 +8,22 @@ Four capabilities, each with a fixed primary channel + fallback chain:
   comments  FxEmbed /2/conversation (cursor paging, full reply list)
   scrape    FxEmbed /2/profile/<h>/statuses?with_replies=1 (cursor paging)
             -> optional RSSHub /twitter/user/<h> -> fail loud
-  search    Nitter public instances (free, no login) || local
-            SearXNG site:x.com (free, index-based) || Exa hosted MCP
-            semantic index via Nitter-mirror status pages (free,
-            anonymous rate limit) — merged by priority, deduped
+  search    Four legs in parallel, merged by priority, deduped:
+            Nitter public instances (free, no login; candidate pool
+            self-refreshes from status.d420.de + the nitter wiki,
+            two-stage admission: prefilter, then a real local search
+            probe) || local SearXNG site:x.com (free, index-based)
+            || DuckDuckGo html direct site:x.com via Tor (free,
+            index-based) || Exa hosted MCP semantic index via
+            Nitter-mirror status pages (free, anonymous rate limit)
             -> FxEmbed /2/search
             -> optional Grok CLI x_search -> optional Weir x-search
             -> [fallback: web search with site:x.com]
 
   trends    X trending topics: FxEmbed /2/trends (global)
-            -> trends24.in country page (--region <slug>, with volumes);
+            -> trends24.in country page (--region <slug>, with volumes)
+            -> getdaytrends.com fallback (global + country pages,
+            volumes are rounded K-level approximations);
             each run snapshots to a state file and prints rank deltas
   hot       Chinese-platform hot lists via the public newsnow API
             (weibo/zhihu/bilibili-hot-search/douyin/toutiao/baidu)
@@ -55,7 +61,17 @@ Environment variables (all optional):
   XKIT_SYNDICATION_CMD  Path to a syndication reader invoked as
                       `<cmd> <url-or-id>` for the read fallback
   XKIT_NITTER_HOSTS   Comma-separated Nitter instance hostnames,
-                      overriding the built-in rotation list
+                      overriding the built-in rotation list (also
+                      disables pool auto-refresh: the list is pinned)
+  XKIT_NITTER_REFRESH 0 disables Nitter pool auto-refresh (built-in
+                      pool only)
+  XKIT_DDG            0 disables the DuckDuckGo html search leg
+  XKIT_DDG_TOR        Tor SOCKS address for the DDG leg
+                      (default: XKIT_TOR_PROXY or 127.0.0.1:9050)
+  XKIT_EXA            0 disables the Exa search leg
+  XKIT_EXA_API_KEY    Exa API key (lifts the anonymous rate limit)
+  XKIT_TRENDS24_DISABLE 1 makes the trends24 source raise (test hook
+                      for exercising the getdaytrends fallback)
 """
 import argparse
 import html as _html
@@ -642,28 +658,186 @@ def _probe_nitter_instance(host):
     return cls
 
 
-def _nitter_pool_ordered():
-    """Instance pool ordered healthy-first; probes concurrently when stale.
+# ---- Nitter pool auto-refresh (2026-12-11) ----
+# Candidate set = built-in pool ∪ status.d420.de hosts (prefiltered:
+# points>0 or recent_pings non-empty) ∪ zedeus/nitter wiki Public
+# domains. Admission is two-stage: a candidate counts as search-usable
+# only after a local true probe (GET / clears bot markers AND a real
+# search returns timeline items with /status/ links). Refresh runs at
+# most every 30 minutes (state-file timestamp), each host costs at
+# most 2 requests per round, and two consecutive failed rounds bench
+# a host for 24h. Fetch failures fall back silently to the built-in
+# pool. Measured at merge time (2026-12-11): 39 candidate hosts, 0
+# search-usable (network-wide bot-wall/rate-limit period) — the value
+# is pool self-healing; status reports the usable count honestly.
 
-    Health is cached in the state file for 30 minutes (mechanism borrowed
-    from ythx-101/x-tweet-fetcher's probe+cache failover, reimplemented).
+_NITTER_HOST_RE = re.compile(r"[a-z0-9][a-z0-9.\-]{2,80}\.[a-z]{2,12}\Z")
+
+
+def _valid_nitter_host(host):
+    h = str(host or "").strip().lower().rstrip(".")
+    if not _NITTER_HOST_RE.fullmatch(h):
+        return ""
+    if any(x in h for x in ("github", "x.com", "twitter", "raw.")):
+        return ""
+    return h
+
+
+def _nitter_fetch_d420():
+    """status.d420.de candidates, prefiltered. Returns [(host, points)]."""
+    try:
+        d = http_json("https://status.d420.de/api/v1/instances", timeout=20)
+    except Exception as e:
+        print(f"[xkit] nitter pool: d420 fetch failed: {str(e)[:120]}", file=sys.stderr)
+        return []
+    out = []
+    for h in d.get("hosts") or []:
+        if not isinstance(h, dict):
+            continue
+        host = _valid_nitter_host(h.get("domain"))
+        if not host:
+            continue
+        points = h.get("points") or 0
+        pings = h.get("recent_pings")
+        pings_ok = bool(pings) if not isinstance(pings, (int, float)) else pings > 0
+        if (isinstance(points, (int, float)) and points > 0) or pings_ok:
+            out.append((host, points if isinstance(points, (int, float)) else 0))
+    out.sort(key=lambda x: -x[1])
+    return out
+
+
+def _nitter_fetch_wiki():
+    """Public instance domains from the zedeus/nitter wiki table."""
+    try:
+        _, raw = http_get(
+            "https://raw.githubusercontent.com/wiki/zedeus/nitter/Instances.md",
+            timeout=20)
+    except Exception as e:
+        print(f"[xkit] nitter pool: wiki fetch failed: {str(e)[:120]}", file=sys.stderr)
+        return []
+    text = raw.decode("utf-8", "replace")
+    hosts = []
+    for m in re.finditer(r"https?://([a-z0-9][a-z0-9.\-]*\.[a-z]{2,12})", text.lower()):
+        host = _valid_nitter_host(m.group(1))
+        if host and host not in hosts:
+            hosts.append(host)
+    return hosts
+
+
+def _nitter_true_probe(host):
+    """Two-request admission probe. Returns (usable, classification)."""
+    code, text = _curl_get(f"https://{host}/", timeout=4)
+    cls = _classify_nitter_page(code, text)
+    if code in (401, 403, 429):
+        cls = "bot-wall"
+    if cls not in ("ok", "empty"):
+        return False, cls
+    q = urllib.parse.urlencode({"f": "tweets", "q": "bitcoin"})
+    code, text = _curl_get(f"https://{host}/search?{q}", timeout=8)
+    if code != 200:
+        return False, _classify_nitter_page(code, text)
+    cls = _classify_nitter_page(code, text)
+    if cls == "bot-wall":
+        return False, cls
+    if text.count('class="timeline-item') > 0 and "/status/" in text:
+        return True, "ok"
+    return False, ("empty" if cls == "empty" else "parse-miss")
+
+
+def _nitter_refresh_pool(force=False):
+    """Refresh the candidate pool when stale (>=30 min). Returns meta dict.
+
+    Meta: {candidates, usable, ts, sources:{builtin,d420,wiki}, benched}.
+    Never raises; any failure leaves the previous/built-in pool in place.
     """
+    pinned = bool(os.environ.get("XKIT_NITTER_HOSTS"))
+    if pinned or os.environ.get("XKIT_NITTER_REFRESH", "1") == "0":
+        return {"candidates": list(NITTER_INSTANCES), "usable": [],
+                "ts": 0, "sources": {"builtin": len(NITTER_INSTANCES),
+                                     "d420": 0, "wiki": 0},
+                "benched": 0, "mode": "pinned" if pinned else "refresh-off"}
+    state = _load_state(_state_file())
+    pool = state.get("nitter_pool") or {}
+    now = time.time()
+    if not force and pool.get("candidates") and now - pool.get("ts", 0) < 1800:
+        return pool
+    d420 = _nitter_fetch_d420()
+    wiki = _nitter_fetch_wiki()
+    if not d420 and not wiki and pool.get("candidates"):
+        return pool  # both sources down: keep last known pool
+    candidates = list(NITTER_INSTANCES)
+    for host, _pts in d420:
+        if host not in candidates:
+            candidates.append(host)
+    for host in wiki:
+        if host not in candidates:
+            candidates.append(host)
+    fails = pool.get("fails") or {}
+    banned = pool.get("banned_until") or {}
+    active = [h for h in candidates if banned.get(h, 0) <= now]
+    from concurrent.futures import ThreadPoolExecutor
+    health = state.get("nitter_health") or {}
+    usable = []
+    with ThreadPoolExecutor(max_workers=12) as ex:
+        results = list(ex.map(_nitter_true_probe, active))
+    for host, (ok, cls) in zip(active, results):
+        health[host] = {"status": "ok" if ok else cls, "ts": now}
+        if ok:
+            usable.append(host)
+            fails.pop(host, None)
+        else:
+            fails[host] = int(fails.get(host, 0)) + 1
+            if fails[host] >= 2:
+                banned[host] = now + 86400  # two failed rounds: bench 24h
+                fails.pop(host, None)
+    meta = {"candidates": candidates, "usable": usable, "ts": now,
+            "sources": {"builtin": len(NITTER_INSTANCES),
+                        "d420": len(d420), "wiki": len(wiki)},
+            "benched": sum(1 for v in banned.values() if v > now),
+            "fails": fails, "banned_until": banned, "mode": "refreshed"}
+    state["nitter_pool"] = meta
+    state["nitter_health"] = health
+    try:
+        _save_state(_state_file(), state)
+    except Exception:
+        pass
+    print(f"[xkit] nitter pool: {len(candidates)} candidates "
+          f"(builtin={meta['sources']['builtin']} d420={len(d420)} wiki={len(wiki)}), "
+          f"{len(usable)} search-usable, {meta['benched']} benched", file=sys.stderr)
+    return meta
+
+
+def _nitter_pool_ordered():
+    """Instance pool ordered usable/healthy-first.
+
+    The candidate pool self-refreshes at most every 30 minutes
+    (two-stage admission, see _nitter_refresh_pool); health ordering
+    uses the cached probe results (mechanism borrowed from
+    ythx-101/x-tweet-fetcher's probe+cache failover, reimplemented).
+    When refresh is off/pinned, the built-in pool is probed as before.
+    """
+    meta = _nitter_refresh_pool()
+    candidates = meta.get("candidates") or list(NITTER_INSTANCES)
     state = _load_state(_state_file())
     health = state.get("nitter_health") or {}
     now = time.time()
-    stale = [h for h in NITTER_INSTANCES
-             if now - (health.get(h) or {}).get("ts", 0) > 1800]
-    if stale:
-        from concurrent.futures import ThreadPoolExecutor
-        with ThreadPoolExecutor(max_workers=8) as ex:
-            for host, status in zip(stale, ex.map(_probe_nitter_instance, stale)):
-                health[host] = {"status": status, "ts": now}
-        state["nitter_health"] = health
-        _save_state(_state_file(), state)
+    if meta.get("mode") in ("pinned", "refresh-off"):
+        stale = [h for h in candidates
+                 if now - (health.get(h) or {}).get("ts", 0) > 1800]
+        if stale:
+            from concurrent.futures import ThreadPoolExecutor
+            with ThreadPoolExecutor(max_workers=8) as ex:
+                for host, status in zip(stale, ex.map(_probe_nitter_instance, stale)):
+                    health[host] = {"status": status, "ts": now}
+            state["nitter_health"] = health
+            _save_state(_state_file(), state)
+    usable = set(meta.get("usable") or [])
     rank = {"ok": 0, "unknown": 1, "empty": 1}
-    return sorted(NITTER_INSTANCES,
-                  key=lambda h: (rank.get((health.get(h) or {}).get("status"), 2),
-                                 NITTER_INSTANCES.index(h)))
+    order = {h: i for i, h in enumerate(candidates)}
+    return sorted(candidates,
+                  key=lambda h: (0 if h in usable else 1,
+                                 rank.get((health.get(h) or {}).get("status"), 2),
+                                 order[h]))
 
 
 def _nitter_cursor(html_text):
@@ -761,9 +935,9 @@ def search_nitter(query, count, budget=75):
     """
     global _NITTER_LAST_MODE, _NITTER_LAST_FULL_MATCH
     _NITTER_LAST_MODE, _NITTER_LAST_FULL_MATCH = "", False
-    deadline = time.time() + budget
     multi_term = len(_decompose_terms(query)) >= 2
-    ordered = _nitter_pool_ordered()
+    ordered = _nitter_pool_ordered()  # may refresh the pool (<=30min cadence)
+    deadline = time.time() + budget  # budget starts after any pool refresh
     health = (_load_state(_state_file()).get("nitter_health") or {})
     live = [h for h in ordered
             if (health.get(h) or {}).get("status") in ("ok", "unknown", "empty")]
@@ -1066,7 +1240,7 @@ def search_exa(query, count):
         return [], "off"
     init = {"jsonrpc": "2.0", "id": 1, "method": "initialize",
             "params": {"protocolVersion": "2025-03-26", "capabilities": {},
-                       "clientInfo": {"name": "xkit", "version": "2.1"}}}
+                       "clientInfo": {"name": "xkit", "version": "2.2"}}}
     code, sess, body = _exa_post(init, timeout=40)
     if code == 429 or "rate limit" in body.lower():
         print("[xkit] exa: rate limited (429) at initialize, leg skipped", file=sys.stderr)
@@ -1097,6 +1271,118 @@ def search_exa(query, count):
     return posts, ("ok" if posts else "empty")
 
 
+# ---------------- DuckDuckGo html leg (2026-12-11) ----------------
+# Direct html.duckduckgo.com site:x.com search through Tor. Measured
+# 2026-12-11: HTTP 200 with result__a anchors in 1.5-1.9s; the bot
+# challenge answers HTTP 202 / "bots use DuckDuckGo" and a fresh Tor
+# circuit (random SOCKS isolation credentials) clears it. DDG's index
+# carries x.com status AND article pages; Chinese recall beats Exa's
+# mirror index, so this leg ranks above Exa in the merge buckets.
+# Index leg like SearXNG: not realtime. XKIT_DDG=0 disables.
+
+_DDG_STATUS_RE = re.compile(r"(?:x\.com|twitter\.com)/([A-Za-z0-9_]{1,30})/status/(\d+)")
+_DDG_ARTICLE_RE = re.compile(r"(?:x\.com|twitter\.com)/([A-Za-z0-9_]{1,30})/article/(\d+)")
+_DDG_RESERVED = {"i", "home", "search", "explore", "notifications",
+                 "messages", "settings", "login", "signup", "legal",
+                 "about", "tos", "privacy", "undefined", "null", "none"}
+
+
+def _ddg_tor_addr():
+    return (os.environ.get("XKIT_DDG_TOR") or TOR_PROXY or "127.0.0.1:9050")
+
+
+def _ddg_fetch(url, cred=None, timeout=20):
+    """One DDG html fetch via Tor. Returns (http_code, body_str)."""
+    addr = _ddg_tor_addr()
+    proxy = f"socks5h://{cred}:x@{addr}" if cred else f"socks5h://{addr}"
+    cmd = ["curl", "-s", "-m", str(timeout), "--proto", "=https",
+           "--max-filesize", str(MAX_BODY), "--proxy", proxy,
+           "-A", UA, "-w", "\n%{http_code}", url]
+    try:
+        p = subprocess.run(cmd, capture_output=True, timeout=timeout + 10)
+    except Exception:
+        return 0, ""
+    body, _, code_s = p.stdout.rpartition(b"\n")
+    code = int(code_s) if code_s.strip().isdigit() else 0
+    return code, body.decode("utf-8", "replace")
+
+
+def _ddg_parse(html_text, count):
+    """Parse DDG html results into xkit post dicts (status + article)."""
+    anchors = re.findall(r'class="result__a"[^>]*href="([^"]+)"[^>]*>(.*?)</a>',
+                         html_text, re.S)
+    snippets = re.findall(r'class="result__snippet"[^>]*>(.*?)</a>', html_text, re.S)
+    posts = []
+    for i, (href, title_html) in enumerate(anchors):
+        href = _html.unescape(href)
+        m_uddg = re.search(r"uddg=([^&]+)", href)
+        target = urllib.parse.unquote(m_uddg.group(1)) if m_uddg else href
+        if "legal.x.com" in target:
+            continue
+        kind = "status"
+        m = _DDG_STATUS_RE.search(target)
+        if not m:
+            m = _DDG_ARTICLE_RE.search(target)
+            kind = "article"
+        if not m:
+            continue  # profile pages, hashtags, non-X results: drop
+        handle, sid = m.group(1), m.group(2)
+        if handle.lower() in _DDG_RESERVED:
+            continue
+        if not re.fullmatch(r"[A-Za-z0-9_]{1,15}", handle):
+            continue
+        title = _strip_html(_html.unescape(title_html))
+        snippet = (_strip_html(_html.unescape(snippets[i]))
+                   if i < len(snippets) else "")
+        text = (title + (" — " + snippet if snippet else ""))[:280]
+        posts.append({
+            "handle": handle,
+            "id": sid,
+            "date": "",
+            "text": text,
+            "stats": {},
+            "url": f"https://x.com/{handle}/{kind}/{sid}",
+            "engine": "duckduckgo",
+        })
+        if len(posts) >= count:
+            break
+    return posts
+
+
+def search_ddg(query, count):
+    """DuckDuckGo html direct leg. Returns (posts, status).
+
+    status: ok / empty / 202 / fail / off. Never raises; a challenged
+    or failed leg returns no posts and the caller names it in the
+    channel line. Bot-challenge (HTTP 202 or the bots-use-DDG page)
+    retries on a fresh Tor circuit via random SOCKS isolation
+    credentials, at most 4 attempts total.
+    """
+    if os.environ.get("XKIT_DDG", "1") == "0":
+        return [], "off"
+    url = ("https://html.duckduckgo.com/html/?q="
+           + urllib.parse.quote("site:x.com " + query))
+    challenged = False
+    for attempt in range(4):
+        cred = None if attempt == 0 else os.urandom(4).hex()
+        code, text = _ddg_fetch(url, cred=cred)
+        if code == 200 and 'class="result__a"' in text:
+            posts = _ddg_parse(text, count)
+            return posts, ("ok" if posts else "empty")
+        if code == 202 or "bots use DuckDuckGo" in text:
+            challenged = True
+            continue  # fresh circuit next attempt
+        if code == 200:
+            return [], "empty"  # answered, but no result anchors
+        print(f"[xkit] ddg: attempt {attempt + 1} http={code}", file=sys.stderr)
+    if challenged:
+        print("[xkit] ddg: bot challenge persisted after 4 circuits, leg skipped",
+              file=sys.stderr)
+        return [], "202"
+    print("[xkit] ddg: fetch failed, leg skipped", file=sys.stderr)
+    return [], "fail"
+
+
 def _print_search_posts(query, posts, via):
     print(f"search '{_clean(query)}': {len(posts)} results via {via}")
     for p in posts:
@@ -1114,11 +1400,12 @@ def cmd_search(args):
     # Free-first: free no-login channels first; paid pools (Grok/Weir)
     # only as late fallback.
     # 1) Nitter public instances (free, no login; real X top search)
-    # Legs 1-3 run in parallel (2026-12-11): Nitter full-match wins for
-    # freshness/stats; the index legs (SearXNG, Exa) add coverage the
-    # guest index misses. Results merge by priority bucket
-    # [nitter-full] > [searxng] > [exa] > [nitter-partial], deduped by
-    # status id, capped at 2*count+10 so index extras actually surface.
+    # Legs 1-4 run in parallel (2026-12-11): Nitter full-match wins for
+    # freshness/stats; the index legs (SearXNG, DDG, Exa) add coverage
+    # the guest index misses. Results merge by priority bucket
+    # [nitter-full] > [searxng] > [ddg] > [exa] > [nitter-partial]
+    # (DDG above Exa: stronger Chinese recall), deduped by status id,
+    # capped at 2*count+10 so index extras actually surface.
     import threading
     sx = {}
     sx_done = threading.Event()
@@ -1144,14 +1431,22 @@ def cmd_search(args):
         ex["posts"], ex["status"] = search_exa(args.query, args.count)
         ex_done.set()
 
+    dd = {}
+    dd_done = threading.Event()
+
+    def _dd_leg():
+        dd["posts"], dd["status"] = search_ddg(args.query, args.count)
+        dd_done.set()
+
     threading.Thread(target=_sx_leg, daemon=True).start()
     threading.Thread(target=_nt_leg, daemon=True).start()
     threading.Thread(target=_ex_leg, daemon=True).start()
+    threading.Thread(target=_dd_leg, daemon=True).start()
     index_ready_at = None
     while time.time() - t0 < 80:
-        if nt_done.is_set() and sx_done.is_set() and ex_done.is_set():
+        if nt_done.is_set() and sx_done.is_set() and ex_done.is_set() and dd_done.is_set():
             break
-        if sx_done.is_set() and ex_done.is_set():
+        if sx_done.is_set() and ex_done.is_set() and dd_done.is_set():
             # Index legs settled; give Nitter a short grace to land a
             # full-match before answering from the index alone.
             if index_ready_at is None:
@@ -1168,6 +1463,13 @@ def cmd_search(args):
         buckets.append(sx["posts"])
         lang = _SEARXNG_LANG[detect_lang(args.query)]
         leg_notes.append(f"searxng(lang={lang})={len(sx['posts'])}")
+    if dd.get("posts"):
+        buckets.append(dd["posts"])
+        leg_notes.append(f"ddg={len(dd['posts'])}")
+    elif dd.get("status") in ("202", "fail", "empty"):
+        leg_notes.append(f"ddg({dd['status']})")
+    elif not dd_done.is_set():
+        leg_notes.append("ddg(timeout)")
     if ex.get("posts"):
         buckets.append(ex["posts"])
         leg_notes.append(f"exa={len(ex['posts'])}")
@@ -1323,6 +1625,8 @@ def _fx_trends(count):
 
 
 def _trends24(region, count):
+    if os.environ.get("XKIT_TRENDS24_DISABLE") == "1":
+        raise RuntimeError("trends24 disabled by XKIT_TRENDS24_DISABLE (test hook)")
     path = f"{region}/" if region else ""
     _, raw = http_get(f"https://trends24.in/{path}", timeout=30)
     html_text = raw.decode("utf-8", "replace")
@@ -1345,6 +1649,39 @@ def _trends24(region, count):
     return out
 
 
+def _getdaytrends(region, count):
+    """getdaytrends.com fallback board (2026-12-11).
+
+    Same region slugs as trends24 (japan, united-states, ...; ~63
+    country pages measured). Volumes are rounded K-level values
+    ("372.7K tweets"), so entries carry approx=True and the display
+    marks them with ~.
+    """
+    path = f"{region}/" if region else ""
+    _, raw = http_get(f"https://getdaytrends.com/{path}", timeout=30)
+    html_text = raw.decode("utf-8", "replace")
+    out = []
+    row_re = re.compile(
+        r'<th[^>]*class="[^"]*\bpos\b[^"]*"[^>]*>.*?</th>\s*'
+        r'<td[^>]*class="[^"]*\bmain\b[^"]*"[^>]*>\s*<a[^>]*>([^<]+)</a>(.*?)</td>',
+        re.S)
+    for m in row_re.finditer(html_text):
+        name = _clean(_html.unescape(m.group(1)))[:120]
+        if not name:
+            continue
+        vm = re.search(r'<span[^>]*class="[^"]*\bsmall\b[^"]*"[^>]*>([^<]+)</span>',
+                       m.group(2))
+        volume = None
+        if vm:
+            vtxt = _html.unescape(vm.group(1)).replace("tweets", "").strip()
+            volume = _num(vtxt) or None
+        out.append({"name": name, "context": "", "volume": volume,
+                    "approx": True})
+        if len(out) >= count:
+            break
+    return out
+
+
 def cmd_trends(args):
     count = max(1, min(args.count, 50))
     region = (args.region or "").strip().lower()
@@ -1352,22 +1689,55 @@ def cmd_trends(args):
         print("[xkit] bad region slug (lowercase letters, digits, hyphens)")
         sys.exit(2)
     source = f"trends24:{region or 'worldwide'}" if region else "fxembed"
-    try:
-        trends = _trends24(region, count) if region else _fx_trends(count)
-        if not region and not trends:
-            trends = _fx_trends(count)  # documented occasional empty reply
-        if not region and len(trends) < 10:
+    trends = []
+    errors = []
+    if region:
+        try:
+            trends = _trends24(region, count)
+        except Exception as e:
+            errors.append(f"trends24: {str(e)[:120]}")
+        if len(trends) < min(count, 10):
+            # trends24 failed or came back short: getdaytrends fallback.
+            try:
+                alt = _getdaytrends(region, count)
+            except Exception as e:
+                errors.append(f"getdaytrends: {str(e)[:120]}")
+                alt = []
+            if len(alt) > len(trends):
+                trends = alt
+                source = f"getdaytrends:{region}"
+    else:
+        try:
+            trends = _fx_trends(count)
+            if not trends:
+                trends = _fx_trends(count)  # documented occasional empty reply
+        except Exception as e:
+            errors.append(f"fxembed: {str(e)[:120]}")
+        if len(trends) < 10:
             # FxEmbed sometimes returns a short list; trends24 carries a
             # fuller board, so prefer whichever is longer.
             try:
                 alt = _trends24("", count)
-            except Exception:
+            except Exception as e:
+                errors.append(f"trends24: {str(e)[:120]}")
                 alt = []
             if len(alt) > len(trends):
                 trends = alt
                 source = "trends24:worldwide"
-    except Exception as e:
-        print(f"[xkit] trends failed: {str(e)[:160]}")
+        if len(trends) < min(count, 10):
+            try:
+                alt = _getdaytrends("", count)
+            except Exception as e:
+                errors.append(f"getdaytrends: {str(e)[:120]}")
+                alt = []
+            if len(alt) > len(trends):
+                trends = alt
+                source = "getdaytrends:worldwide"
+    if errors:
+        for err in errors:
+            print(f"[xkit] trends source note: {err}", file=sys.stderr)
+    if not trends and errors:
+        print("[xkit] trends failed: " + "; ".join(errors)[:300])
         sys.exit(3)
     if not trends:
         print("[xkit] no trends returned")
@@ -1383,7 +1753,11 @@ def cmd_trends(args):
             tag = f"▲{d}" if d > 0 else (f"▼{-d}" if d < 0 else "—")
         else:
             tag = "NEW" if prev else ""
-        vol = f"  {t['volume']:,} posts" if t.get("volume") else ""
+        if t.get("volume"):
+            vol = (f"  ~{t['volume']:,} posts (approx)" if t.get("approx")
+                   else f"  {t['volume']:,} posts")
+        else:
+            vol = ""
         ctx = f"  [{t['context']}]" if t.get("context") else ""
         print(f"{i:>2}. {_clean(t['name'])}  {tag}{vol}{ctx}".rstrip())
     dropped = [n for n in prev if n not in {t["name"] for t in trends}]
@@ -1462,6 +1836,9 @@ def _watch_measure(keyword, count):
     if not posts:
         posts = search_searxng(keyword, count)
         via = "searxng" if posts else None
+    if not posts:
+        posts, _ddg_status = search_ddg(keyword, count)
+        via = "ddg" if posts else None
     likes = 0
     for p in posts:
         st = p.get("stats") or {}
@@ -1549,11 +1926,34 @@ def cmd_status(args):
         code, sess, body = _exa_post(
             {"jsonrpc": "2.0", "id": 1, "method": "initialize",
              "params": {"protocolVersion": "2025-03-26", "capabilities": {},
-                        "clientInfo": {"name": "xkit", "version": "2.1"}}}, timeout=20)
+                        "clientInfo": {"name": "xkit", "version": "2.2"}}}, timeout=20)
         if code == 429 or "rate limit" in body.lower():
             return False, "rate limited (429)"
         return code == 200 and bool(sess), f"hosted MCP initialize HTTP {code}"
     probe("exa-search", exa_probe)
+    def ddg_probe():
+        if os.environ.get("XKIT_DDG", "1") == "0":
+            return False, "disabled (XKIT_DDG=0)"
+        posts, st = search_ddg("bitcoin", 3)
+        return bool(posts), f"{len(posts)} x.com results via Tor" if posts else f"leg status={st}"
+    probe("ddg-search", ddg_probe)
+    def pool_probe():
+        meta = _nitter_refresh_pool()
+        cands = meta.get("candidates") or []
+        usable = meta.get("usable") or []
+        src = meta.get("sources") or {}
+        age = int(time.time() - meta.get("ts", 0)) if meta.get("ts") else -1
+        detail = (f"{len(cands)} candidates (builtin={src.get('builtin', 0)} "
+                  f"d420={src.get('d420', 0)} wiki={src.get('wiki', 0)}), "
+                  f"{len(usable)} search-usable, {meta.get('benched', 0)} benched, "
+                  f"refreshed {age}s ago" if age >= 0 else
+                  f"{len(cands)} candidates, mode={meta.get('mode', '?')}")
+        return bool(usable), detail
+    probe("nitter-pool", pool_probe)
+    def gdt_probe():
+        items = _getdaytrends("", 5)
+        return bool(items), f"{len(items)} worldwide trends (fallback board)"
+    probe("getdaytrends", gdt_probe)
     if _searxng_base():
         def sx():
             posts = search_searxng("bitcoin", 3)
