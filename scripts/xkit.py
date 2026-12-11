@@ -8,13 +8,15 @@ Four capabilities, each with a fixed primary channel + fallback chain:
   comments  FxEmbed /2/conversation (cursor paging, full reply list)
   scrape    FxEmbed /2/profile/<h>/statuses?with_replies=1 (cursor paging)
             -> optional RSSHub /twitter/user/<h> -> fail loud
-  search    Four legs in parallel, merged by priority, deduped:
+  search    Six legs in parallel, merged by priority, deduped:
             Nitter public instances (free, no login; candidate pool
             self-refreshes from status.d420.de + the nitter wiki,
             two-stage admission: prefilter, then a real local search
             probe) || local SearXNG site:x.com (free, index-based)
             || DuckDuckGo html direct site:x.com via Tor (free,
-            index-based) || Exa hosted MCP semantic index via
+            index-based) || Tavily keyless search API (free, no key,
+            include_domains=x.com) || You.com keyless MCP search
+            (free, no key) || Exa hosted MCP semantic index via
             Nitter-mirror status pages (free, anonymous rate limit)
             -> FxEmbed /2/search
             -> optional Grok CLI x_search -> optional Weir x-search
@@ -70,6 +72,10 @@ Environment variables (all optional):
                       (default: XKIT_TOR_PROXY or 127.0.0.1:9050)
   XKIT_EXA            0 disables the Exa search leg
   XKIT_EXA_API_KEY    Exa API key (lifts the anonymous rate limit)
+  XKIT_TAVILY         0 disables the Tavily keyless search leg
+  XKIT_TAVILY_API_KEY Tavily API key (optional; keyless mode is the
+                      default and needs no key)
+  XKIT_YOU            0 disables the You.com keyless search leg
   XKIT_TRENDS24_DISABLE 1 makes the trends24 source raise (test hook
                       for exercising the getdaytrends fallback)
 """
@@ -1240,7 +1246,7 @@ def search_exa(query, count):
         return [], "off"
     init = {"jsonrpc": "2.0", "id": 1, "method": "initialize",
             "params": {"protocolVersion": "2025-03-26", "capabilities": {},
-                       "clientInfo": {"name": "xkit", "version": "2.2"}}}
+                       "clientInfo": {"name": "xkit", "version": "2.3"}}}
     code, sess, body = _exa_post(init, timeout=40)
     if code == 429 or "rate limit" in body.lower():
         print("[xkit] exa: rate limited (429) at initialize, leg skipped", file=sys.stderr)
@@ -1383,6 +1389,200 @@ def search_ddg(query, count):
     return [], "fail"
 
 
+# ---------------- Tavily keyless leg (2026-12-11) ----------------
+# Tavily's search API answers without any key when the request carries
+# the header "X-Tavily-Access-Mode: keyless" (shared trial channel,
+# dynamically throttled). Measured 2026-12-11 via Tor: HTTP 200 in
+# ~2-3s, include_domains=["x.com"] returns status AND article URLs
+# with content snippets; Chinese recall is the strongest of the index
+# legs (query 免费额度: 18 status + 2 article, all 20 snippets contain
+# the query term, zero overlap with the other legs' merged set that
+# round). CloudFront intermittently answers 403 on some Tor exits;
+# a fresh circuit (random SOCKS isolation credentials) clears it,
+# at most 3 attempts. Queries sent are public search words only.
+# XKIT_TAVILY=0 disables; XKIT_TAVILY_API_KEY switches to a keyed
+# call (Authorization: Bearer) if the user ever registers one.
+
+_TAVILY_URL = "https://api.tavily.com/search"
+
+
+def _tor_curl_post(url, payload, headers, timeout=30):
+    """One HTTPS POST via Tor with random circuit credentials.
+
+    Returns (http_code, body_str). Each call uses fresh SOCKS
+    isolation credentials, so retries land on a new Tor circuit.
+    """
+    addr = _ddg_tor_addr()
+    cred = os.urandom(4).hex()
+    # A browser UA over Tor trips both APIs' WAF (measured 2026-12-11:
+    # browser UA -> 403, plain client UA -> 200); identify as xkit.
+    cmd = ["curl", "-s", "-m", str(timeout), "--proto", "=https",
+           "--max-filesize", str(MAX_BODY),
+           "--proxy", f"socks5h://{cred}:x@{addr}",
+           "-X", "POST", url, "-A", "xkit/2.3",
+           "-w", "\n%{http_code}"]
+    for h in headers:
+        cmd += ["-H", h]
+    cmd += ["-d", json.dumps(payload)]
+    try:
+        p = subprocess.run(cmd, capture_output=True, timeout=timeout + 10)
+    except Exception:
+        return 0, ""
+    body, _, code_s = p.stdout.rpartition(b"\n")
+    code = int(code_s) if code_s.strip().isdigit() else 0
+    return code, body.decode("utf-8", "replace")
+
+
+def _index_url_post(url, title, snippet, date, engine):
+    """Build a post dict from an x.com status/article URL, else None."""
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme != "https" or parsed.hostname not in ("x.com", "twitter.com"):
+        return None
+    kind = "status"
+    m = re.match(r"/([A-Za-z0-9_]{1,15})/status/(\d+)", parsed.path)
+    if not m:
+        m = re.match(r"/([A-Za-z0-9_]{1,15})/article/(\d+)", parsed.path)
+        kind = "article"
+    if not m:
+        return None  # profiles, /i/trending/, hashtags: not posts
+    handle, sid = m.group(1), m.group(2)
+    if handle.lower() in _DDG_RESERVED:
+        return None
+    text = _strip_html(_html.unescape(title or ""))
+    snip = _strip_html(_html.unescape(snippet or ""))
+    snip = re.sub(r"\s+", " ", snip).strip()
+    if snip and snip not in text:
+        text = (text + " — " + snip) if text else snip
+    return {
+        "handle": handle,
+        "id": sid,
+        "date": (date or "")[:10],
+        "text": text[:280],
+        "stats": {},
+        "url": f"https://x.com/{handle}/{kind}/{sid}",
+        "engine": engine,
+    }
+
+
+def search_tavily(query, count):
+    """Tavily keyless search leg. Returns (posts, status).
+
+    status: ok / empty / 403 / fail / off. Never raises.
+    """
+    if os.environ.get("XKIT_TAVILY", "1") == "0":
+        return [], "off"
+    payload = {"query": query,
+               "max_results": min(max(count * 2, 10), 20),
+               "search_depth": "basic",
+               "include_domains": ["x.com"]}
+    headers = ["Content-Type: application/json"]
+    api_key = os.environ.get("XKIT_TAVILY_API_KEY", "")
+    if api_key:
+        headers.append(f"Authorization: Bearer {api_key}")
+    else:
+        headers.append("X-Tavily-Access-Mode: keyless")
+    challenged = False
+    for attempt in range(3):
+        code, body = _tor_curl_post(_TAVILY_URL, payload, headers)
+        if code == 200:
+            try:
+                d = json.loads(body)
+            except Exception:
+                challenged = True
+                continue
+            posts = []
+            for r in d.get("results") or []:
+                p = _index_url_post(r.get("url", ""), r.get("title", ""),
+                                    r.get("content", ""),
+                                    r.get("published_date", ""), "tavily")
+                if p:
+                    posts.append(p)
+                if len(posts) >= count:
+                    break
+            return posts, ("ok" if posts else "empty")
+        if code == 403:
+            challenged = True
+            continue  # fresh Tor circuit next attempt
+        print(f"[xkit] tavily: attempt {attempt + 1} http={code}", file=sys.stderr)
+    if challenged:
+        print("[xkit] tavily: 403 persisted after 3 circuits, leg skipped",
+              file=sys.stderr)
+        return [], "403"
+    print("[xkit] tavily: fetch failed, leg skipped", file=sys.stderr)
+    return [], "fail"
+
+
+# ---------------- You.com keyless leg (2026-12-11) ----------------
+# You.com's hosted MCP has a keyless free endpoint
+# (https://api.you.com/mcp/free; the main /mcp endpoint answers 401
+# and points here). Measured 2026-12-11 via Tor: tools/call you-search
+# with an inline site:x.com filter returns ranked web results whose
+# URLs include fresh status pages (Japanese query surfaced same-day
+# posts the other index legs missed). The free tier rate-limits per
+# egress IP ("Rate limited by You.com API"); a fresh Tor circuit
+# clears it, at most 3 attempts. Queries sent are public search
+# words only. XKIT_YOU=0 disables.
+
+_YOU_MCP_URL = "https://api.you.com/mcp/free"
+
+
+def search_you(query, count):
+    """You.com keyless MCP search leg. Returns (posts, status).
+
+    status: ok / empty / 429 / fail / off. Never raises.
+    """
+    if os.environ.get("XKIT_YOU", "1") == "0":
+        return [], "off"
+    payload = {"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+               "params": {"name": "you-search",
+                          "arguments": {
+                              "query": "site:x.com " + query,
+                              "count": min(max(count * 3, 10), 30)}}}
+    headers = ["Content-Type: application/json",
+               "Accept: application/json, text/event-stream"]
+    limited = False
+    for attempt in range(3):
+        code, body = _tor_curl_post(_YOU_MCP_URL, payload, headers)
+        if code != 200:
+            print(f"[xkit] you: attempt {attempt + 1} http={code}", file=sys.stderr)
+            continue
+        text = ""
+        for line in body.splitlines():
+            if not line.startswith("data:"):
+                continue
+            try:
+                d = json.loads(line[5:].strip())
+            except Exception:
+                continue
+            for c in (d.get("result") or {}).get("content") or []:
+                if c.get("type") == "text":
+                    text += c.get("text", "")
+        if "Rate limited" in text:
+            limited = True
+            continue  # fresh Tor circuit next attempt
+        try:
+            web = (json.loads(text).get("results") or {}).get("web") or []
+        except Exception:
+            print("[xkit] you: unparseable result, leg skipped", file=sys.stderr)
+            return [], "fail"
+        posts = []
+        for r in web:
+            snip = " ".join(r.get("snippets") or []) or r.get("description", "")
+            p = _index_url_post(r.get("url", ""), r.get("title", ""),
+                                snip, r.get("page_age", ""), "you")
+            if p:
+                posts.append(p)
+            if len(posts) >= count:
+                break
+        return posts, ("ok" if posts else "empty")
+    if limited:
+        print("[xkit] you: rate limited after 3 circuits, leg skipped",
+              file=sys.stderr)
+        return [], "429"
+    print("[xkit] you: fetch failed, leg skipped", file=sys.stderr)
+    return [], "fail"
+
+
 def _print_search_posts(query, posts, via):
     print(f"search '{_clean(query)}': {len(posts)} results via {via}")
     for p in posts:
@@ -1400,12 +1600,14 @@ def cmd_search(args):
     # Free-first: free no-login channels first; paid pools (Grok/Weir)
     # only as late fallback.
     # 1) Nitter public instances (free, no login; real X top search)
-    # Legs 1-4 run in parallel (2026-12-11): Nitter full-match wins for
-    # freshness/stats; the index legs (SearXNG, DDG, Exa) add coverage
-    # the guest index misses. Results merge by priority bucket
-    # [nitter-full] > [searxng] > [ddg] > [exa] > [nitter-partial]
-    # (DDG above Exa: stronger Chinese recall), deduped by status id,
-    # capped at 2*count+10 so index extras actually surface.
+    # Legs run in parallel (2026-12-11): Nitter full-match wins for
+    # freshness/stats; the index legs (SearXNG, DDG, Tavily, You, Exa)
+    # add coverage the guest index misses. Results merge by priority
+    # bucket [nitter-full] > [searxng] > [ddg] > [tavily] > [you] >
+    # [exa] > [nitter-partial] (Tavily/You above Exa: Tavily has the
+    # strongest Chinese recall, You surfaces fresher posts, Exa's
+    # mirror index recalls no Chinese status pages), deduped by
+    # status id, capped at 3*count+10 so index extras surface.
     import threading
     sx = {}
     sx_done = threading.Event()
@@ -1438,15 +1640,33 @@ def cmd_search(args):
         dd["posts"], dd["status"] = search_ddg(args.query, args.count)
         dd_done.set()
 
+    tv = {}
+    tv_done = threading.Event()
+
+    def _tv_leg():
+        tv["posts"], tv["status"] = search_tavily(args.query, args.count)
+        tv_done.set()
+
+    yu = {}
+    yu_done = threading.Event()
+
+    def _yu_leg():
+        yu["posts"], yu["status"] = search_you(args.query, args.count)
+        yu_done.set()
+
     threading.Thread(target=_sx_leg, daemon=True).start()
     threading.Thread(target=_nt_leg, daemon=True).start()
     threading.Thread(target=_ex_leg, daemon=True).start()
     threading.Thread(target=_dd_leg, daemon=True).start()
+    threading.Thread(target=_tv_leg, daemon=True).start()
+    threading.Thread(target=_yu_leg, daemon=True).start()
     index_ready_at = None
     while time.time() - t0 < 80:
-        if nt_done.is_set() and sx_done.is_set() and ex_done.is_set() and dd_done.is_set():
+        if (nt_done.is_set() and sx_done.is_set() and ex_done.is_set()
+                and dd_done.is_set() and tv_done.is_set() and yu_done.is_set()):
             break
-        if sx_done.is_set() and ex_done.is_set() and dd_done.is_set():
+        if (sx_done.is_set() and ex_done.is_set() and dd_done.is_set()
+                and tv_done.is_set() and yu_done.is_set()):
             # Index legs settled; give Nitter a short grace to land a
             # full-match before answering from the index alone.
             if index_ready_at is None:
@@ -1470,6 +1690,20 @@ def cmd_search(args):
         leg_notes.append(f"ddg({dd['status']})")
     elif not dd_done.is_set():
         leg_notes.append("ddg(timeout)")
+    if tv.get("posts"):
+        buckets.append(tv["posts"])
+        leg_notes.append(f"tavily={len(tv['posts'])}")
+    elif tv.get("status") in ("403", "fail", "empty"):
+        leg_notes.append(f"tavily({tv['status']})")
+    elif not tv_done.is_set():
+        leg_notes.append("tavily(timeout)")
+    if yu.get("posts"):
+        buckets.append(yu["posts"])
+        leg_notes.append(f"you={len(yu['posts'])}")
+    elif yu.get("status") in ("429", "fail", "empty"):
+        leg_notes.append(f"you({yu['status']})")
+    elif not yu_done.is_set():
+        leg_notes.append("you(timeout)")
     if ex.get("posts"):
         buckets.append(ex["posts"])
         leg_notes.append(f"exa={len(ex['posts'])}")
@@ -1488,7 +1722,7 @@ def cmd_search(args):
                 continue
             seen_ids.add(p["id"])
             merged.append(p)
-    merged = merged[:args.count * 2 + 10]
+    merged = merged[:args.count * 3 + 10]
     if merged:
         _print_search_posts(args.query, merged,
                             "merged[" + " + ".join(leg_notes) + "] (index legs are not realtime)")
@@ -1926,7 +2160,7 @@ def cmd_status(args):
         code, sess, body = _exa_post(
             {"jsonrpc": "2.0", "id": 1, "method": "initialize",
              "params": {"protocolVersion": "2025-03-26", "capabilities": {},
-                        "clientInfo": {"name": "xkit", "version": "2.2"}}}, timeout=20)
+                        "clientInfo": {"name": "xkit", "version": "2.3"}}}, timeout=20)
         if code == 429 or "rate limit" in body.lower():
             return False, "rate limited (429)"
         return code == 200 and bool(sess), f"hosted MCP initialize HTTP {code}"
@@ -1937,6 +2171,18 @@ def cmd_status(args):
         posts, st = search_ddg("bitcoin", 3)
         return bool(posts), f"{len(posts)} x.com results via Tor" if posts else f"leg status={st}"
     probe("ddg-search", ddg_probe)
+    def tavily_probe():
+        if os.environ.get("XKIT_TAVILY", "1") == "0":
+            return False, "disabled (XKIT_TAVILY=0)"
+        posts, st = search_tavily("bitcoin", 3)
+        return bool(posts), f"{len(posts)} x.com results keyless via Tor" if posts else f"leg status={st}"
+    probe("tavily-search", tavily_probe)
+    def you_probe():
+        if os.environ.get("XKIT_YOU", "1") == "0":
+            return False, "disabled (XKIT_YOU=0)"
+        posts, st = search_you("bitcoin", 3)
+        return bool(posts), f"{len(posts)} x.com results keyless via Tor" if posts else f"leg status={st}"
+    probe("you-search", you_probe)
     def pool_probe():
         meta = _nitter_refresh_pool()
         cands = meta.get("candidates") or []
