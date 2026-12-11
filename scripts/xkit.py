@@ -8,8 +8,11 @@ Four capabilities, each with a fixed primary channel + fallback chain:
   comments  FxEmbed /2/conversation (cursor paging, full reply list)
   scrape    FxEmbed /2/profile/<h>/statuses?with_replies=1 (cursor paging)
             -> optional RSSHub /twitter/user/<h> -> fail loud
-  search    Nitter public instances (free, no login) -> optional local
-            SearXNG site:x.com (free, index-based) -> FxEmbed /2/search
+  search    Nitter public instances (free, no login) || local
+            SearXNG site:x.com (free, index-based) || Exa hosted MCP
+            semantic index via Nitter-mirror status pages (free,
+            anonymous rate limit) — merged by priority, deduped
+            -> FxEmbed /2/search
             -> optional Grok CLI x_search -> optional Weir x-search
             -> [fallback: web search with site:x.com]
 
@@ -922,6 +925,178 @@ def search_searxng(query, count):
     return posts
 
 
+# ---------------- Exa leg (2026-12-11) ----------------
+# Exa's hosted MCP (https://mcp.exa.ai/mcp) works anonymously. Its index
+# does not carry x.com status pages, but it does carry Nitter-mirror
+# /<handle>/status/<id> pages, which map 1:1 back to x.com URLs. The leg
+# is an index leg like SearXNG: semantic recall, not realtime. Anonymous
+# use is rate-limited per egress IP (measured 2026-12-11: 429 after a
+# handful of searches); a 429 skips the leg quietly and is named in the
+# channel line. Set XKIT_EXA_API_KEY to lift the anonymous limit, or
+# XKIT_EXA=0 to disable the leg.
+
+EXA_MCP_URL = os.environ.get("XKIT_EXA_MCP_URL", "https://mcp.exa.ai/mcp")
+_EXA_STATUS_RE = re.compile(r"^/([A-Za-z0-9_]{1,15})/status/(\d{5,25})(?:[/?#]|$)")
+
+
+def _exa_post(payload, session=None, timeout=30):
+    """One MCP JSON-RPC POST via curl. Returns (http_code, session_id, body)."""
+    attempts = [(None, timeout)]
+    if TOR_PROXY:
+        attempts.append((TOR_PROXY, timeout + 15))
+    for proxy, tmo in attempts:
+        cmd = ["curl", "-s", "-i", "-m", str(tmo), "--proto", "=https",
+               "--max-filesize", str(MAX_BODY), "-X", "POST", EXA_MCP_URL,
+               "-H", "Content-Type: application/json",
+               "-H", "Accept: application/json, text/event-stream",
+               "-A", "xkit-exa/1.0"]
+        if session:
+            cmd += ["-H", f"Mcp-Session-Id: {session}"]
+        api_key = os.environ.get("XKIT_EXA_API_KEY", "")
+        if api_key:
+            cmd += ["-H", f"x-api-key: {api_key}"]
+        cmd += ["-d", json.dumps(payload)]
+        if proxy:
+            cmd += ["--socks5-hostname", proxy]
+        try:
+            p = subprocess.run(cmd, capture_output=True, timeout=tmo + 10)
+        except Exception:
+            continue
+        raw = p.stdout.decode("utf-8", "replace")
+        # A proxy CONNECT adds its own "HTTP/1.1 200 Connection
+        # established" header block before the real one; consume every
+        # leading header block and keep the last status/session seen.
+        code = 0
+        sess = session
+        rest = raw
+        while True:
+            head, sep, tail = rest.partition("\r\n\r\n")
+            if not sep:
+                head, sep, tail = rest.partition("\n\n")
+            if not sep or not head.lstrip().startswith("HTTP/"):
+                break
+            for line in head.splitlines():
+                low = line.lower()
+                if low.startswith("http/"):
+                    parts = line.split()
+                    if len(parts) > 1 and parts[1].isdigit():
+                        code = int(parts[1])
+                elif low.startswith("mcp-session-id:"):
+                    sess = line.split(":", 1)[1].strip()
+            rest = tail
+            if not rest.lstrip().startswith("HTTP/"):
+                break
+        body = rest
+        if code:
+            return code, sess, body
+    return 0, session, ""
+
+
+def _exa_rpc_text(body):
+    """Extract the tool-result text from an MCP SSE/JSON response body."""
+    for line in body.splitlines():
+        if not line.startswith("data:"):
+            continue
+        try:
+            d = json.loads(line[5:].strip())
+        except Exception:
+            continue
+        if "error" in d:
+            return None, json.dumps(d["error"], ensure_ascii=False)
+        content = (d.get("result") or {}).get("content") or []
+        texts = [c.get("text", "") for c in content if c.get("type") == "text"]
+        if texts:
+            joined = "\n".join(texts)
+            if (d.get("result") or {}).get("isError"):
+                return None, joined
+            return joined, ""
+    return None, body[:200]
+
+
+def _exa_parse_posts(text, count):
+    """Parse web_search_exa text output into xkit post dicts.
+
+    Entries look like: Title: ... / URL: ... / Published: ... /
+    Highlights: ... Only URLs whose path is /<handle>/status/<id>
+    (x.com, twitter.com, or a Nitter mirror) become posts.
+    """
+    posts = []
+    entries = re.split(r"\n(?=Title: )", text)
+    for entry in entries:
+        m_url = re.search(r"^URL:\s*(\S+)", entry, re.M)
+        if not m_url:
+            continue
+        parsed = urllib.parse.urlparse(m_url.group(1))
+        if parsed.scheme != "https":
+            continue
+        m = _EXA_STATUS_RE.match(parsed.path)
+        if not m:
+            continue
+        handle, sid = m.group(1), m.group(2)
+        if handle.lower() in ("undefined", "null", "none"):
+            continue  # mirror artifact: placeholder handle, dead x.com URL
+        m_pub = re.search(r"^Published:\s*(.+)$", entry, re.M)
+        hl = ""
+        m_hl = re.search(r"Highlights:\n(.*?)(?:\nTitle: |\Z)", entry, re.S)
+        if m_hl:
+            hl = _strip_html(m_hl.group(1))
+            hl = re.sub(r"\s+", " ", hl).strip()
+        posts.append({
+            "handle": handle,
+            "id": sid,
+            "date": (m_pub.group(1).strip() if m_pub else ""),
+            "text": hl[:280],
+            "stats": {},
+            "url": f"https://x.com/{handle}/status/{sid}",
+            "engine": "exa",
+        })
+        if len(posts) >= count:
+            break
+    return posts
+
+
+def search_exa(query, count):
+    """Exa semantic index leg. Returns (posts, status).
+
+    status: ok / empty / 429 / fail / off. Never raises; a failed or
+    rate-limited leg returns no posts and the caller names it in the
+    channel line.
+    """
+    if os.environ.get("XKIT_EXA", "1") == "0":
+        return [], "off"
+    init = {"jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {"protocolVersion": "2025-03-26", "capabilities": {},
+                       "clientInfo": {"name": "xkit", "version": "2.1"}}}
+    code, sess, body = _exa_post(init, timeout=40)
+    if code == 429 or "rate limit" in body.lower():
+        print("[xkit] exa: rate limited (429) at initialize, leg skipped", file=sys.stderr)
+        return [], "429"
+    if code != 200 or not sess:
+        print(f"[xkit] exa: initialize failed http={code}, leg skipped", file=sys.stderr)
+        return [], "fail"
+    _exa_post({"jsonrpc": "2.0", "method": "notifications/initialized"}, sess, timeout=15)
+    call = {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": {"name": "web_search_exa",
+                       "arguments": {
+                           "query": query,
+                           "numResults": min(max(count * 2, 10), 20),
+                           "objective": (
+                               "Return only X (Twitter) posts. Rank pages whose "
+                               "URL contains /status/ first (x.com, twitter.com, "
+                               "or Nitter mirror domains). Exclude blogs, news "
+                               "articles, product pages and tool landing pages.")}}}
+    code, _, body = _exa_post(call, sess, timeout=60)
+    text, err = _exa_rpc_text(body)
+    if code == 429 or "rate limit" in (err + body[:400]).lower():
+        print("[xkit] exa: rate limited (429), leg skipped", file=sys.stderr)
+        return [], "429"
+    if text is None:
+        print(f"[xkit] exa: search failed http={code} {err[:120]}, leg skipped", file=sys.stderr)
+        return [], "fail"
+    posts = _exa_parse_posts(text, count)
+    return posts, ("ok" if posts else "empty")
+
+
 def _print_search_posts(query, posts, via):
     print(f"search '{_clean(query)}': {len(posts)} results via {via}")
     for p in posts:
@@ -939,9 +1114,11 @@ def cmd_search(args):
     # Free-first: free no-login channels first; paid pools (Grok/Weir)
     # only as late fallback.
     # 1) Nitter public instances (free, no login; real X top search)
-    # Legs 1-2 run in parallel (2026-12-11): Nitter full-match wins for
-    # freshness/stats; SearXNG wins over Nitter partial matches; a 6s
-    # grace lets a slow Nitter full-match beat an early SearXNG answer.
+    # Legs 1-3 run in parallel (2026-12-11): Nitter full-match wins for
+    # freshness/stats; the index legs (SearXNG, Exa) add coverage the
+    # guest index misses. Results merge by priority bucket
+    # [nitter-full] > [searxng] > [exa] > [nitter-partial], deduped by
+    # status id, capped at 2*count+10 so index extras actually surface.
     import threading
     sx = {}
     sx_done = threading.Event()
@@ -960,35 +1137,60 @@ def cmd_search(args):
         nt["full"] = _NITTER_LAST_FULL_MATCH
         nt_done.set()
 
+    ex = {}
+    ex_done = threading.Event()
+
+    def _ex_leg():
+        ex["posts"], ex["status"] = search_exa(args.query, args.count)
+        ex_done.set()
+
     threading.Thread(target=_sx_leg, daemon=True).start()
     threading.Thread(target=_nt_leg, daemon=True).start()
-    sx_ready_at = None
+    threading.Thread(target=_ex_leg, daemon=True).start()
+    index_ready_at = None
     while time.time() - t0 < 80:
-        if nt_done.is_set() and nt.get("posts") and nt.get("full"):
+        if nt_done.is_set() and sx_done.is_set() and ex_done.is_set():
             break
-        if sx_done.is_set() and sx.get("posts"):
-            if sx_ready_at is None:
-                sx_ready_at = time.time()
-            if nt_done.is_set() or time.time() - sx_ready_at > 6:
+        if sx_done.is_set() and ex_done.is_set():
+            # Index legs settled; give Nitter a short grace to land a
+            # full-match before answering from the index alone.
+            if index_ready_at is None:
+                index_ready_at = time.time()
+            if time.time() - index_ready_at > 6:
                 break
-        if nt_done.is_set() and sx_done.is_set():
-            break
         time.sleep(0.25)
+    buckets = []
+    leg_notes = []
     if nt.get("posts") and nt.get("full"):
-        _print_search_posts(args.query, nt["posts"],
-                            f"nitter({nt['host']},{nt['mode']})")
-        print(f"[xkit] channel=nitter-search({nt['host']}) elapsed={time.time()-t0:.1f}s")
-        return
+        buckets.append(nt["posts"])
+        leg_notes.append(f"nitter({nt['host']},{nt['mode']})={len(nt['posts'])}")
     if sx.get("posts"):
+        buckets.append(sx["posts"])
         lang = _SEARXNG_LANG[detect_lang(args.query)]
-        _print_search_posts(args.query, sx["posts"],
-                            f"searxng(site:x.com,lang={lang}, index-based)")
-        print(f"[xkit] channel=searxng-x-search elapsed={time.time()-t0:.1f}s")
-        return
-    if nt.get("posts"):
-        _print_search_posts(args.query, nt["posts"],
-                            f"nitter({nt['host']},decomposed partial-match)")
-        print(f"[xkit] channel=nitter-search({nt['host']}) elapsed={time.time()-t0:.1f}s")
+        leg_notes.append(f"searxng(lang={lang})={len(sx['posts'])}")
+    if ex.get("posts"):
+        buckets.append(ex["posts"])
+        leg_notes.append(f"exa={len(ex['posts'])}")
+    elif ex.get("status") in ("429", "fail", "empty"):
+        leg_notes.append(f"exa({ex['status']})")
+    elif not ex_done.is_set():
+        leg_notes.append("exa(timeout)")
+    if nt.get("posts") and not nt.get("full"):
+        buckets.append(nt["posts"])
+        leg_notes.append(f"nitter({nt['host']},decomposed partial-match)={len(nt['posts'])}")
+    merged = []
+    seen_ids = set()
+    for bucket in buckets:
+        for p in bucket:
+            if p["id"] in seen_ids:
+                continue
+            seen_ids.add(p["id"])
+            merged.append(p)
+    merged = merged[:args.count * 2 + 10]
+    if merged:
+        _print_search_posts(args.query, merged,
+                            "merged[" + " + ".join(leg_notes) + "] (index legs are not realtime)")
+        print(f"[xkit] channel=merged-search elapsed={time.time()-t0:.1f}s")
         return
     print("[xkit] nitter: no instance returned results", file=sys.stderr)
     if _searxng_base():
@@ -1341,6 +1543,17 @@ def cmd_status(args):
         posts, host = search_nitter("bitcoin", 3)
         return bool(posts), f"{host}: {len(posts)} tweets" if posts else "no instance answered"
     probe("nitter-search", nit)
+    def exa_probe():
+        if os.environ.get("XKIT_EXA", "1") == "0":
+            return False, "disabled (XKIT_EXA=0)"
+        code, sess, body = _exa_post(
+            {"jsonrpc": "2.0", "id": 1, "method": "initialize",
+             "params": {"protocolVersion": "2025-03-26", "capabilities": {},
+                        "clientInfo": {"name": "xkit", "version": "2.1"}}}, timeout=20)
+        if code == 429 or "rate limit" in body.lower():
+            return False, "rate limited (429)"
+        return code == 200 and bool(sess), f"hosted MCP initialize HTTP {code}"
+    probe("exa-search", exa_probe)
     if _searxng_base():
         def sx():
             posts = search_searxng("bitcoin", 3)

@@ -16,7 +16,7 @@ git clone https://github.com/Jonnyhlkw/muse-xkit.git ~/workspace/custom-skills/m
 python3 ~/workspace/custom-skills/muse-xkit/scripts/xkit.py status   # 先看通道健康矩阵
 ```
 
-可选通道环境变量：`XKIT_SEARXNG_URL`（本地 SearXNG，需 JSON 输出；不设则自动探测 127.0.0.1:8888，`XKIT_SEARXNG_START_CMD` 指向启动脚本可自启、`XKIT_SEARXNG_AUTOSTART=0` 关闭）、`XKIT_RSSHUB_URL`（RSSHub）、`XKIT_TOR_PROXY`（SOCKS5 重试）、`XKIT_NITTER_HOSTS`（自定义 Nitter 实例表）、`XKIT_STATE`（trends/watch 状态文件，默认 ~/.xkit_state.json）、`XKIT_WEIR_CMD` / `XKIT_SYNDICATION_CMD`（自备付费/助手通道）。不设就跳过，免费通道照常。
+可选通道环境变量：`XKIT_SEARXNG_URL`（本地 SearXNG，需 JSON 输出；不设则自动探测 127.0.0.1:8888，`XKIT_SEARXNG_START_CMD` 指向启动脚本可自启、`XKIT_SEARXNG_AUTOSTART=0` 关闭）、`XKIT_EXA`（Exa 语义索引腿默认开，`=0` 关闭；`XKIT_EXA_API_KEY` 填免费 Key 抬匿名限流、`XKIT_EXA_MCP_URL` 换端点）、`XKIT_RSSHUB_URL`（RSSHub）、`XKIT_TOR_PROXY`（SOCKS5 重试）、`XKIT_NITTER_HOSTS`（自定义 Nitter 实例表）、`XKIT_STATE`（trends/watch 状态文件，默认 ~/.xkit_state.json）、`XKIT_WEIR_CMD` / `XKIT_SYNDICATION_CMD`（自备付费/助手通道）。不设就跳过，免费通道照常。
 
 ## 八条命令与回退链
 
@@ -36,7 +36,7 @@ python3 scripts/xkit.py watch <关键词...> [--count 20]          # 关键词�
 | read 读帖 | FxEmbed v2 status → FxEmbed v1 → 可选 syndication 助手 → 活浏览器兜底 |
 | comments 读评论 | FxEmbed /2/conversation（cursor 分页，可全量翻）→ 活浏览器兜底 |
 | scrape 扒时间线 | FxEmbed statuses?with_replies=1（分页，默认过滤回他人的回复）→ 可选 RSSHub /twitter/user → 报错说清 |
-| search 搜索 | Nitter 公开实例（真 X 搜索，健康探针+查询分解+分页）∥ 本地 SearXNG site:x.com（语言自动检测）两腿并行 → FxEmbed /2/search → 可选 Grok x_search → 可选 Weir → 网页搜索 site:x.com 兜底 |
+| search 搜索 | 三腿并行合并：Nitter 公开实例（真 X 搜索，健康探针+查询分解+分页）∥ 本地 SearXNG site:x.com（语言自动检测）∥ Exa 托管 MCP 语义索引腿（经 Nitter 镜像 status 页召回，匿名限流）；按优先级桶合并去重 → FxEmbed /2/search → 可选 Grok x_search → 可选 Weir → 网页搜索 site:x.com 兜底 |
 | trends 趋势榜 | FxEmbed /2/trends 全球榜 → trends24.in 地区页（带发帖量）；每次运行快照入状态文件，输出 ▲/▼/NEW 与掉榜名单 |
 | hot 热榜 | newsnow 公开接口（微博/知乎/B站热搜/抖音/头条/百度） |
 | watch 涨速 | 复用免费搜索链测帖子量+互动量，与滚动基线（历史中位数）算倍数判 new/RISING/steady/falling；挂定时任务即持续跟踪 |
