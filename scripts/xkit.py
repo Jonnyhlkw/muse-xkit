@@ -1036,22 +1036,8 @@ def _searxng_query(base, query, lang):
     return http_json(f"{base}/search?{q}", timeout=60)
 
 
-def search_searxng(query, count):
-    """Free X search via a local SearXNG site:x.com (search-engine index).
-
-    Index-based, not realtime. Language-aware (ja/ko/zh/es/en detected
-    from the query script/words); one retry when engines report
-    transient unresponsiveness. Returns posts list.
-    """
-    base = _searxng_base()
-    if not base:
-        return []
-    lang = _SEARXNG_LANG[detect_lang(query)]
-    try:
-        d = _searxng_query(base, query, lang)
-    except Exception as e:
-        print(f"[xkit] searxng failed: {str(e)[:160]}", file=sys.stderr)
-        return []
+def _searxng_parse(d, cap, seen):
+    """Extract x.com status posts from a SearXNG JSON payload (dedup by id)."""
     posts = []
     for r in d.get("results") or []:
         url = r.get("url") or ""
@@ -1065,6 +1051,9 @@ def search_searxng(query, count):
         handle, sid = segs[0], segs[2]
         if not re.fullmatch(r"[A-Za-z0-9_]{1,15}", handle) or not re.fullmatch(r"\d{1,25}", sid):
             continue
+        if sid in seen:
+            continue
+        seen.add(sid)
         posts.append({
             "handle": handle,
             "id": sid,
@@ -1074,8 +1063,62 @@ def search_searxng(query, count):
             "url": f"https://x.com/{handle}/status/{sid}",
             "engine": r.get("engine") or "",
         })
-        if len(posts) >= count:
+        if len(posts) >= cap:
             break
+    return posts
+
+
+_CJK_RUN = re.compile(r"[一-鿿]+")
+
+
+def _zh_query_variants(query):
+    """Extra SearXNG query forms that raise Chinese recall (2026-12-11).
+
+    Measured on the local SearXNG (Tor exit): a quoted-phrase form added
+    4-6 unique status ids per pure-CJK query and a bigram-spaced form
+    3-9, while baidu/sogou/360/yandex engines are all blocked or
+    crashing from this egress and bing returns no status pages.
+    Quoted form only for a single CJK run (mixed-script quotes returned
+    zero); bigram form splits CJK runs of length >= 4 into bigrams.
+    """
+    variants = []
+    if re.fullmatch(r"[一-鿿]{2,}", query.strip()):
+        variants.append(f'"{query.strip()}"')
+
+    def _bigram(m):
+        run = m.group(0)
+        if len(run) < 4:
+            return run
+        return " ".join(run[i:i + 2] for i in range(0, len(run) - 1, 2))
+
+    spaced = _CJK_RUN.sub(_bigram, query)
+    if spaced != query:
+        variants.append(spaced)
+    return variants
+
+
+def search_searxng(query, count):
+    """Free X search via a local SearXNG site:x.com (search-engine index).
+
+    Index-based, not realtime. Language-aware (ja/ko/zh/es/en detected
+    from the query script/words); one retry when engines report
+    transient unresponsiveness. Chinese queries additionally run
+    quoted/bigram variants (see _zh_query_variants) and merge unique
+    results. Returns posts list.
+    """
+    base = _searxng_base()
+    if not base:
+        return []
+    lang = _SEARXNG_LANG[detect_lang(query)]
+    zh = lang == "zh-CN"
+    cap = count * 2 if zh else count
+    seen = set()
+    try:
+        d = _searxng_query(base, query, lang)
+    except Exception as e:
+        print(f"[xkit] searxng failed: {str(e)[:160]}", file=sys.stderr)
+        return []
+    posts = _searxng_parse(d, cap, seen)
     if not posts:
         # Transient engine flakiness (CAPTCHA cooldowns, empty index
         # answers) zeroes the leg for minutes at a time; one retry.
@@ -1086,29 +1129,34 @@ def search_searxng(query, count):
         except Exception as e:
             print(f"[xkit] searxng retry failed: {str(e)[:160]}", file=sys.stderr)
             return []
-        for r in d.get("results") or []:
-            url = r.get("url") or ""
-            parsed = urllib.parse.urlparse(url)
-            host = parsed.netloc.lower()
-            if parsed.scheme != "https" or host not in ("x.com", "twitter.com", "www.x.com", "www.twitter.com"):
+        posts = _searxng_parse(d, cap, seen)
+    if zh and len(posts) < cap:
+        # Variant queries in parallel (~1s each serially); merge in
+        # variant order for deterministic output.
+        import threading
+        variants = _zh_query_variants(query)
+        fetched = {}
+
+        def _fetch_variant(v):
+            try:
+                fetched[v] = _searxng_query(base, v, lang)
+            except Exception as e:
+                print(f"[xkit] searxng variant failed: {str(e)[:120]}", file=sys.stderr)
+
+        threads = [threading.Thread(target=_fetch_variant, args=(v,), daemon=True)
+                   for v in variants]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=20)
+        for v in variants:
+            if len(posts) >= cap or v not in fetched:
                 continue
-            segs = [seg for seg in parsed.path.split("/") if seg]
-            if len(segs) < 3 or segs[1] != "status":
-                continue
-            handle, sid = segs[0], segs[2]
-            if not re.fullmatch(r"[A-Za-z0-9_]{1,15}", handle) or not re.fullmatch(r"\d{1,25}", sid):
-                continue
-            posts.append({
-                "handle": handle,
-                "id": sid,
-                "date": r.get("publishedDate") or "",
-                "text": _strip_html(r.get("content") or r.get("title") or ""),
-                "stats": {},
-                "url": f"https://x.com/{handle}/status/{sid}",
-                "engine": r.get("engine") or "",
-            })
-            if len(posts) >= count:
-                break
+            extra = _searxng_parse(fetched[v], cap - len(posts), seen)
+            if extra:
+                print(f"[xkit] searxng zh variant {v!r}: +{len(extra)} unique",
+                      file=sys.stderr)
+            posts += extra
     return posts
 
 
@@ -1362,21 +1410,13 @@ def _ddg_parse(html_text, count):
     return posts
 
 
-def search_ddg(query, count):
-    """DuckDuckGo html direct leg. Returns (posts, status).
+def _ddg_fetch_posts(url, count, attempts=4):
+    """Fetch one DDG html URL with circuit-rotation retries.
 
-    status: ok / empty / 202 / fail / off. Never raises; a challenged
-    or failed leg returns no posts and the caller names it in the
-    channel line. Bot-challenge (HTTP 202 or the bots-use-DDG page)
-    retries on a fresh Tor circuit via random SOCKS isolation
-    credentials, at most 4 attempts total.
+    Returns (posts, status): ok / empty / 202 / fail.
     """
-    if os.environ.get("XKIT_DDG", "1") == "0":
-        return [], "off"
-    url = ("https://html.duckduckgo.com/html/?q="
-           + urllib.parse.quote("site:x.com " + query))
     challenged = False
-    for attempt in range(4):
+    for attempt in range(attempts):
         cred = None if attempt == 0 else os.urandom(4).hex()
         code, text = _ddg_fetch(url, cred=cred)
         if code == 200 and 'class="result__a"' in text:
@@ -1389,11 +1429,55 @@ def search_ddg(query, count):
             return [], "empty"  # answered, but no result anchors
         print(f"[xkit] ddg: attempt {attempt + 1} http={code}", file=sys.stderr)
     if challenged:
-        print("[xkit] ddg: bot challenge persisted after 4 circuits, leg skipped",
+        print(f"[xkit] ddg: bot challenge persisted after {attempts} circuits, leg skipped",
               file=sys.stderr)
         return [], "202"
     print("[xkit] ddg: fetch failed, leg skipped", file=sys.stderr)
     return [], "fail"
+
+
+def search_ddg(query, count):
+    """DuckDuckGo html direct leg. Returns (posts, status).
+
+    status: ok / empty / 202 / fail / off. Never raises; a challenged
+    or failed leg returns no posts and the caller names it in the
+    channel line. Bot-challenge (HTTP 202 or the bots-use-DDG page)
+    retries on a fresh Tor circuit via random SOCKS isolation
+    credentials, at most 4 attempts total. Chinese queries also run
+    the kl=cn-zh regional form and merge unique results (measured
+    2026-12-11: +5-7 unique status ids per zh query, one query went
+    0 -> 7).
+    """
+    if os.environ.get("XKIT_DDG", "1") == "0":
+        return [], "off"
+    zh = detect_lang(query) == "zh"
+    url = ("https://html.duckduckgo.com/html/?q="
+           + urllib.parse.quote("site:x.com " + query))
+    if not zh:
+        return _ddg_fetch_posts(url, count)
+    # Base and kl=cn-zh forms in parallel: sequential would double
+    # the leg's worst-case latency under circuit retries.
+    import threading
+    kl_url = ("https://html.duckduckgo.com/html/?kl=cn-zh&q="
+              + urllib.parse.quote("site:x.com " + query))
+    box = {}
+    t_base = threading.Thread(
+        target=lambda: box.__setitem__("base", _ddg_fetch_posts(url, count * 2)),
+        daemon=True)
+    t_kl = threading.Thread(
+        target=lambda: box.__setitem__("kl", _ddg_fetch_posts(kl_url, count * 2, attempts=2)),
+        daemon=True)
+    t_base.start(); t_kl.start(); t_base.join(); t_kl.join()
+    posts, status = box.get("base") or ([], "fail")
+    kl_posts, kl_status = box.get("kl") or ([], "fail")
+    if kl_posts:
+        seen = {p["id"] for p in posts}
+        extra = [p for p in kl_posts if p["id"] not in seen]
+        if extra:
+            print(f"[xkit] ddg kl=cn-zh: +{len(extra)} unique", file=sys.stderr)
+        posts = (posts + extra)[:count * 2]
+        return posts, "ok"
+    return posts, (status if posts else kl_status)
 
 
 # ---------------- Startpage direct leg (2026-12-11) ----------------
@@ -1843,6 +1927,159 @@ def search_you(query, count):
     return [], "fail"
 
 
+
+# ---------------- stats enrichment + zh heat ordering (2026-12-11) ----------------
+# Index legs (SearXNG/DDG/Tavily/You/Exa) return posts without
+# engagement stats, so merged Chinese results could not be judged or
+# ordered by heat (measured v2.3 baseline: ~10% of merged zh posts
+# carried stats, top-5 median likes 0). FxEmbed v2 status JSON
+# truncates from this egress (the long-standing "Unterminated
+# string" scrape fault), but the v1 endpoint
+# api.fxtwitter.com/<handle>/status/<id> answers cleanly via curl
+# (3/3 probes, ~2.5s each, full likes/retweets/replies/views +
+# created_timestamp). Enrichment backfills stats/date/text for shown
+# posts lacking them; it never removes a post. Chinese merges are
+# then ordered recent-first, heat-descending within each tier.
+
+def _fx1_fetch(url, timeout):
+    """Fetch a FxEmbed v1 URL: Tor route first, direct as fallback.
+
+    Measured 2026-12-11: the env-proxy path to api.fxtwitter.com
+    intermittently returns nothing (curl code 0) while the Tor
+    socks5h route answers in ~1.2s; earlier the same day the direct
+    path worked. Try both, Tor first.
+    """
+    addr = TOR_PROXY or "127.0.0.1:9050"
+    cmd = ["curl", "-s", "-m", str(timeout), "--proto", "=https",
+           "--max-filesize", str(MAX_BODY), "--proxy", f"socks5h://{addr}",
+           "-A", UA, "-w", "\n%{http_code}", url]
+    try:
+        p = subprocess.run(cmd, capture_output=True, timeout=timeout + 5)
+        body, _, code_s = p.stdout.rpartition(b"\n")
+        code = int(code_s) if code_s.strip().isdigit() else 0
+        if code == 200 and body:
+            return body.decode("utf-8", "replace")
+    except Exception:
+        pass
+    code, text = _curl_get(url, timeout=timeout)
+    return text if code == 200 else ""
+
+
+def _fx1_status(handle, sid, timeout=6):
+    """One FxEmbed v1 status fetch. Returns tweet dict or {}."""
+    text = _fx1_fetch(f"{FX1}/{handle}/status/{sid}", timeout)
+    if not text:
+        return {}
+    try:
+        d = json.loads(text)
+    except Exception:
+        return {}
+    tw = d.get("tweet") or {}
+    return tw if isinstance(tw, dict) else {}
+
+
+def _enrich_stats(posts, budget=7.0, cap=30):
+    """Backfill engagement stats via FxEmbed v1 for stat-less posts.
+
+    Parallel fetches under a hard time budget; failures leave the
+    post untouched. Returns the number of posts enriched.
+    Disable with XKIT_FXSTATS=0.
+    """
+    if os.environ.get("XKIT_FXSTATS", "1") == "0":
+        return 0
+    targets = [p for p in posts
+               if not (p.get("stats") or {})
+               and "/status/" in (p.get("url") or "")
+               and re.fullmatch(r"[A-Za-z0-9_]{1,15}", p.get("handle") or "")
+               and re.fullmatch(r"\d{5,25}", p.get("id") or "")][:cap]
+    if not targets:
+        return 0
+    import threading
+    deadline = time.time() + budget
+    results = {}
+
+    def worker(p):
+        tw = _fx1_status(p["handle"], p["id"],
+                         timeout=max(2.0, min(5.0, deadline - time.time())))
+        if tw:
+            results[p["id"]] = tw
+
+    threads = [threading.Thread(target=worker, args=(p,), daemon=True)
+               for p in targets]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=max(0.1, deadline - time.time()))
+    enriched = 0
+    for p in targets:
+        tw = results.get(p["id"])
+        if not tw:
+            continue
+        stats = {}
+        for key, src_key in (("replies", "replies"), ("reposts", "retweets"),
+                             ("likes", "likes"), ("views", "views")):
+            v = tw.get(src_key)
+            if isinstance(v, (int, float)):
+                stats[key] = str(int(v))
+        if stats:
+            p["stats"] = stats
+            enriched += 1
+        ts = tw.get("created_timestamp")
+        if isinstance(ts, (int, float)):
+            p["_ts"] = float(ts)
+            if not p.get("date"):
+                p["date"] = time.strftime("%b %d, %Y \u00b7 %I:%M %p UTC",
+                                          time.gmtime(float(ts)))
+        text = tw.get("text") or ""
+        if text and len(text) > len(p.get("text") or ""):
+            p["text"] = text
+    return enriched
+
+
+def _likes_num(post):
+    """Numeric likes from a stats dict (plain or 1.2K/3.4M forms)."""
+    v = str((post.get("stats") or {}).get("likes") or "").strip()
+    m = re.fullmatch(r"(\d+(?:\.\d+)?)([KMB]?)", v, re.I)
+    if not m:
+        return 0
+    mult = {"": 1, "K": 1_000, "M": 1_000_000, "B": 1_000_000_000}[m.group(2).upper()]
+    return int(float(m.group(1)) * mult)
+
+
+def _post_ts(post):
+    """Best-effort post timestamp (epoch) or None."""
+    ts = post.get("_ts")
+    if isinstance(ts, (int, float)):
+        return float(ts)
+    date = (post.get("date") or "").strip()
+    if not date:
+        return None
+    for fmt in ("%b %d, %Y \u00b7 %I:%M %p UTC", "%Y-%m-%dT%H:%M:%S.%fZ",
+                "%Y-%m-%dT%H:%M:%SZ", "%Y-%m-%d %H:%M:%S"):
+        try:
+            return time.mktime(time.strptime(date, fmt)) - time.timezone
+        except Exception:
+            continue
+    return None
+
+
+def _zh_heat_order(posts):
+    """Order Chinese merges: last-72h tier first, likes desc within.
+
+    Stable for ties and for posts without stats/timestamps (they keep
+    their merge order at the tail of their tier). Reorders only;
+    never drops a post.
+    """
+    now = time.time()
+
+    def key(p):
+        ts = _post_ts(p)
+        tier = 0 if (ts is not None and now - ts <= 72 * 3600) else 1
+        return (tier, -_likes_num(p))
+
+    return sorted(posts, key=key)
+
+
 def _print_search_posts(query, posts, via):
     print(f"search '{_clean(query)}': {len(posts)} results via {via}")
     for p in posts:
@@ -2003,6 +2240,12 @@ def cmd_search(args):
             seen_ids.add(p["id"])
             merged.append(p)
     merged = merged[:args.count * 3 + 10]
+    if merged:
+        enriched = _enrich_stats(merged)
+        if enriched:
+            leg_notes.append(f"fxstats={enriched}")
+        if detect_lang(args.query) == "zh":
+            merged = _zh_heat_order(merged)
     if merged:
         _print_search_posts(args.query, merged,
                             "merged[" + " + ".join(leg_notes) + "] (index legs are not realtime)")

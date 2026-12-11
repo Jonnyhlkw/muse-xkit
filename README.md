@@ -31,7 +31,7 @@ python3 scripts/xkit.py watch <关键词...> [--count 20]           # 关键词�
 | read 读帖 | FxEmbed v2 status → FxEmbed v1 → 可选 syndication 助手 → 浏览器兜底 |
 | comments 读评论 | FxEmbed /2/conversation（cursor 分页）→ 浏览器兜底 |
 | scrape 扒时间线 | FxEmbed statuses（with_replies=1，分页）→ 可选 RSSHub → 报错说清 |
-| search 搜索 | 七腿并行合并（v2.3）：Nitter 公开实例（真 X 搜索）∥ 本地 SearXNG site:x.com ∥ DuckDuckGo html 直连 site:x.com（经 Tor）∥ Startpage 直连 site:x.com（经 Tor，Anubis PoW 本地解）∥ Tavily 免 Key 搜索 API（keyless 头）∥ You.com 免 Key MCP 搜索（/mcp/free）∥ Exa 托管 MCP 语义索引腿；按优先级桶 [Nitter 全词命中] > [SearXNG] > [DDG] > [Startpage] > [Tavily] > [You] > [Exa] > [Nitter 部分命中] 合并去重，上限 3*count+10 → FxEmbed search → 可选 Grok x_search → 可选 Weir → 网页搜索兜底。Nitter 腿带池子自刷新+健康探针+缓存+查询分解+分页；SearXNG 腿自动发现本地实例（可自启）、查询语言自动检测（中/英/日/韩/西实测全通）；DDG、Startpage、Tavily、You、Exa 五腿零配置可用（见下） |
+| search 搜索 | 七腿并行合并（v2.4，中文专项见下）：Nitter 公开实例（真 X 搜索）∥ 本地 SearXNG site:x.com ∥ DuckDuckGo html 直连 site:x.com（经 Tor）∥ Startpage 直连 site:x.com（经 Tor，Anubis PoW 本地解）∥ Tavily 免 Key 搜索 API（keyless 头）∥ You.com 免 Key MCP 搜索（/mcp/free）∥ Exa 托管 MCP 语义索引腿；按优先级桶 [Nitter 全词命中] > [SearXNG] > [DDG] > [Startpage] > [Tavily] > [You] > [Exa] > [Nitter 部分命中] 合并去重，上限 3*count+10 → FxEmbed search → 可选 Grok x_search → 可选 Weir → 网页搜索兜底。Nitter 腿带池子自刷新+健康探针+缓存+查询分解+分页；SearXNG 腿自动发现本地实例（可自启）、查询语言自动检测（中/英/日/韩/西实测全通）；DDG、Startpage、Tavily、You、Exa 五腿零配置可用（见下） |
 | trends 趋势榜 | FxEmbed /2/trends（全球榜）→ trends24.in 国家页（`--region <slug>`，带发帖量）→ getdaytrends.com 备腿（trends24 失败/条数不足时落，量为 K 级约数）；每次运行快照存入状态文件，输出 ▲/▼/NEW 与掉榜名单 |
 | hot 热榜 | newsnow 公开接口（微博/知乎/B站热搜/抖音/头条/百度） |
 | watch 涨速跟踪 | 复用免费搜索链测每词帖子量+互动量，与状态文件里的滚动基线（历史中位数）算倍数，判 new/RISING/steady/falling；状态默认 `~/.xkit_state.json`（`--state` 或 `XKIT_STATE` 可改），挂定时任务即持续跟踪 |
@@ -63,6 +63,7 @@ python3 ~/workspace/custom-skills/muse-xkit/scripts/xkit.py status
 - **Nitter 池自刷新（v2.2）**：实例候选 = 内置表 ∪ status.d420.de 健康数据（预筛）∪ nitter wiki Public 表，两段式真探入池（GET / 过 bot 标记 + 真搜出结果才算可用），30 分钟至多刷一轮、连败两轮冷却 24h、拉取失败回退内置表。社区实例月月翻牌时池子自愈，不用改代码；`status` 的 nitter-pool 行报候选/可用数。`XKIT_NITTER_REFRESH=0` 关刷新，`XKIT_NITTER_HOSTS` 钉死名单。
 - **Tavily 免 Key 腿（v2.3，默认开）**：Tavily 搜索 API 带请求头 `X-Tavily-Access-Mode: keyless` 即可免注册免 Key 直调（共享体验通道、动态频控），`include_domains=["x.com"]` 出 status+article 页。经 Tor 随机电路出站，UA 用客户端标识（浏览器 UA 经 Tor 会被 WAF 判 403）；403 换电路重试 ≤3 次。索引腿里中文召回最强，补 Exa 的中文短板。2026-12-11 实测独有增量（对 v2.2 合并基线去重）：免费额度 +18 status+2 article、GTA VI +5、リメイク +10。`XKIT_TAVILY=0` 关闭，`XKIT_TAVILY_API_KEY` 可选切 keyed 调用。
 - **You.com 免 Key 腿（v2.3，默认开）**：You.com 托管 MCP 的免 Key 端点 `https://api.you.com/mcp/free`，`you-search` 带内联 `site:x.com` 过滤出 status+article 页。经 Tor 随机电路出站；免费档按出口 IP 限流，换电路重试 ≤3 次、channel 行标注 `you(429)`。索引腿里新鲜度最好。2026-12-11 实测独有增量：免费额度 +25、GTA VI +10、リメイク +18。`XKIT_YOU=0` 关闭。
+- **中文专项（v2.4，默认开）**：中文查询额外跑 SearXNG 变体查询（引号短语+二元分词，独有 +3–9 条/查询）与 DDG 的 kl=cn-zh 区域变体（独有 +5–7）；合并后用 FxEmbed v1 并行回填互动数据（点赞/转发/回复/浏览，channel 行标 `fxstats=N`，`XKIT_FXSTATS=0` 关）；中文结果按「72 小时内优先、层内点赞降序」排序。配对实测：中文带互动数据比例 13%→83%，前五帖中位点赞多条从 0 升到三四位数。
 - **getdaytrends 备腿（v2.2）**：trends24 失败或条数不足时自动落 getdaytrends.com（全球 + 约 63 国家页，`--region` slug 通用），发帖量为 K 级约数、输出带 ~ 标注。
 - **RSSHub 回退**：自托管 RSSHub，设 `XKIT_RSSHUB_URL=http://127.0.0.1:1200`，scrape 主通道失败时自动落它。
 - **Grok x_search**：装 Grok CLI 并登录即可自动探测启用，耗你自己的 Grok 订阅池；免费通道全灭时才轮到它。

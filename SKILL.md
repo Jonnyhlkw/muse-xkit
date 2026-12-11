@@ -36,7 +36,7 @@ python3 scripts/xkit.py watch <关键词...> [--count 20]          # 关键词�
 | read 读帖 | FxEmbed v2 status → FxEmbed v1 → 可选 syndication 助手 → 活浏览器兜底 |
 | comments 读评论 | FxEmbed /2/conversation（cursor 分页，可全量翻）→ 活浏览器兜底 |
 | scrape 扒时间线 | FxEmbed statuses?with_replies=1（分页，默认过滤回他人的回复）→ 可选 RSSHub /twitter/user → 报错说清 |
-| search 搜索 | 七腿并行合并：Nitter 公开实例（真 X 搜索，池子自刷新+健康探针+查询分解+分页）∥ 本地 SearXNG site:x.com（语言自动检测）∥ DuckDuckGo html 直连 site:x.com（经 Tor，status+article 双收）∥ Startpage 直连 site:x.com（经 Tor，Anubis PoW 本地解，独有索引）∥ Tavily 免 Key 搜索 API（keyless 头，中文召回最强）∥ You.com 免 Key MCP 搜索（/mcp/free，新鲜度最好）∥ Exa 托管 MCP 语义索引腿（经 Nitter 镜像 status 页召回，匿名限流）；按优先级桶 [Nitter 全词] > [SearXNG] > [DDG] > [Startpage] > [Tavily] > [You] > [Exa] > [Nitter 部分] 合并去重，上限 3*count+10 → FxEmbed /2/search → 可选 Grok x_search → 可选 Weir → 网页搜索 site:x.com 兜底 |
+| search 搜索 | 七腿并行合并（v2.4 中文专项：SearXNG 中文变体查询+DDG kl=cn-zh 变体+FxEmbed v1 互动回填+中文热度排序）：Nitter 公开实例（真 X 搜索，池子自刷新+健康探针+查询分解+分页）∥ 本地 SearXNG site:x.com（语言自动检测）∥ DuckDuckGo html 直连 site:x.com（经 Tor，status+article 双收）∥ Startpage 直连 site:x.com（经 Tor，Anubis PoW 本地解，独有索引）∥ Tavily 免 Key 搜索 API（keyless 头，中文召回最强）∥ You.com 免 Key MCP 搜索（/mcp/free，新鲜度最好）∥ Exa 托管 MCP 语义索引腿（经 Nitter 镜像 status 页召回，匿名限流）；按优先级桶 [Nitter 全词] > [SearXNG] > [DDG] > [Startpage] > [Tavily] > [You] > [Exa] > [Nitter 部分] 合并去重，上限 3*count+10 → FxEmbed /2/search → 可选 Grok x_search → 可选 Weir → 网页搜索 site:x.com 兜底 |
 | trends 趋势榜 | FxEmbed /2/trends 全球榜 → trends24.in 地区页（带发帖量）→ getdaytrends.com 备腿（失败/条数不足时落，量为 K 级约数）；每次运行快照入状态文件，输出 ▲/▼/NEW 与掉榜名单 |
 | hot 热榜 | newsnow 公开接口（微博/知乎/B站热搜/抖音/头条/百度） |
 | watch 涨速 | 复用免费搜索链测帖子量+互动量，与滚动基线（历史中位数）算倍数判 new/RISING/steady/falling；挂定时任务即持续跟踪 |
@@ -61,6 +61,7 @@ python3 scripts/xkit.py watch <关键词...> [--count 20]          # 关键词�
 - You.com 免 Key 腿（v2.3）：api.you.com/mcp/free 的 you-search 带 site:x.com 内联过滤出 status+article。经 Tor 随机电路，免费档按 IP 限流、换电路重试 ≤3 次。2026-12-11 实测独有增量：免费额度 +25、GTA VI +10、リメイク +18（当日新帖）。`XKIT_YOU=0` 关。
 - getdaytrends 趋势备腿（v2.2）：trends24 失败或条数不足时落 getdaytrends.com（全球 + 约 63 个国家页，region slug 与 trends24 通用），发帖量为 K 级约数、输出带 ~ 标注；与 trends24 同刻榜单一致（2026-12-11 实测日本/全球两榜）。
 - SearXNG site:x.com：引擎组 duckduckgo,mojeek,bing,yahoo 出 x.com 真帖（startpage 引擎已被其反爬打死、贡献 0，该索引由 Startpage 直连腿覆盖），索引口径非实时；查询语言自动检测（假名→ja、谚文→ko、汉字→zh、西语词表→es）是多地区开关，韩/西不带语言参数为 0。本地实例自动发现（探 127.0.0.1:8888/healthz），可自启。2026-12-11 五语实测中/英/日/韩/西全通（7–9 秒/条），旧串行链仅中文通。
+- 中文专项（v2.4）：① SearXNG 中文变体——中文查询并行加发引号短语（单段纯中文词）与二元分词空格版（CJK 段≥4 字切二元组），实测独有增量 +3–9 条/查询（baidu/sogou 等中文引擎在多数出口不可用，变体查询是免 Key 的增量来源）。② DDG kl=cn-zh 区域变体与主查询并行，独有 +5–7。③ FxEmbed v1 互动回填（channel 行 `fxstats=N`）：合并后对无互动数据的帖子并行抓 api.fxtwitter.com v1 状态（Tor 优先、7 秒预算、≤30 条），回填点赞/转发/回复/浏览+日期+全文；失败留空不删帖，`XKIT_FXSTATS=0` 关。④ 中文热度排序：中文结果按「72 小时内优先、层内点赞降序」稳定排序。配对实测（同刻交错）：中文带互动数据比例 13%→83%、前五帖中位点赞多条 0→三四位数、合并条数持平、耗时 +6%。
 - X guest-token 搜索已死（adaptive/GraphQL 搜索端点全 404），不作通道。
 - 需 X 账号 cookie 的工具（twscrape、twikit、RSSHub keyword 路由）与免登录规矩冲突，不用。
 
