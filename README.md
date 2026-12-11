@@ -146,4 +146,4 @@ MIT。通道均为第三方公开服务（FxEmbed、Nitter 实例、SearXNG、RS
 
 ## 作者
 
-**原作者：[@Jonnyhlkw](https://x.com/Jonnyhlkw)（X）**
+**[@Jonnyhlkw](https://x.com/Jonnyhlkw)（X）**
