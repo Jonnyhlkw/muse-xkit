@@ -179,20 +179,55 @@ def _clean_block(text):
     return "<untrusted_post>\n" + "\n".join(out) + "\n</untrusted_post>"
 
 
+class _TruncatedBody(OSError):
+    """Response body cut short; carries the partial bytes received so
+    callers that can salvage (scrape) may still use complete items."""
+
+    def __init__(self, msg, body=b""):
+        super().__init__(msg)
+        self.body = body
+
+
 def _fetch_capped(req, timeout):
     with _OPENER.open(req, timeout=min(timeout, 15)) as r:
         deadline = time.monotonic() + timeout
         chunks, total = [], 0
+        try:
+            expected = int(r.headers.get("Content-Length") or 0)
+        except (TypeError, ValueError):
+            expected = 0
         while True:
             if time.monotonic() > deadline:
                 raise TimeoutError("response read exceeded overall deadline")
-            chunk = r.read1(65536)  # read1: return after one recv so the deadline check runs
+            try:
+                chunk = r.read1(65536)  # read1: return after one recv so the deadline check runs
+            except Exception as e:
+                # http.client.IncompleteRead and friends: the connection
+                # closed before the promised body arrived. Surface it
+                # (with the partial bytes) so callers retry on another
+                # path or salvage complete items, instead of parsing a
+                # truncated body as if whole (measured 2026-12-12:
+                # FxEmbed statuses for big accounts cut at ~144KB of
+                # 186KB, later 53KB — the cut point moves).
+                partial = getattr(e, "partial", b"") or b""
+                if partial:
+                    chunks.append(partial)
+                    total += len(partial)
+                raise _TruncatedBody(
+                    f"truncated body: {total}/{expected or '?'} bytes "
+                    f"({type(e).__name__})", b"".join(chunks))
             if not chunk:
                 break
             total += len(chunk)
             if total > MAX_BODY:
                 raise ValueError(f"response body exceeds {MAX_BODY} bytes")
             chunks.append(chunk)
+        if expected and total < expected:
+            # read1 returned b"" on a premature close without raising;
+            # a short body against a declared Content-Length is a
+            # truncation, not a complete response.
+            raise _TruncatedBody(f"truncated body: {total}/{expected} bytes",
+                                 b"".join(chunks))
         return r.status, b"".join(chunks)
 
 
@@ -204,6 +239,10 @@ url, timeout = sys.argv[2], float(sys.argv[3])
 req = urllib.request.Request(url, headers={"User-Agent": m.UA, "Accept": "*/*"})
 try:
     status, body = m._fetch_capped(req, timeout)
+except m._TruncatedBody as e:
+    sys.stdout.buffer.write(e.body)
+    sys.stderr.write(f"Truncated:{e}")
+    sys.exit(5)
 except urllib.error.HTTPError as e:
     sys.stderr.write(f"HTTPError:{e.code}:{e.reason}")
     sys.exit(3)
@@ -224,6 +263,10 @@ def _fetch_via_child(url, timeout):
             capture_output=True, timeout=timeout + 5)
     except subprocess.TimeoutExpired:
         raise TimeoutError("fetch exceeded overall deadline")
+    if p.returncode == 5:
+        msg = p.stderr.decode("utf-8", "replace").strip()
+        raise _TruncatedBody(msg.split(":", 1)[1] if ":" in msg else msg,
+                             p.stdout)
     if p.returncode == 3:
         _, _, rest = p.stderr.decode("utf-8", "replace").partition(":")
         code_s, _, reason = rest.partition(":")
@@ -242,19 +285,28 @@ def _fetch_via_child(url, timeout):
 def http_get(url, timeout=30):
     try:
         return _fetch_via_child(url, timeout)
-    except Exception:
+    except Exception as direct_err:
         if not TOR_PROXY:
             raise
         # One retry through the configured SOCKS5 proxy (e.g. local Tor),
-        # useful when the direct egress path is flaky.
-        p = subprocess.run(["curl", "-s", "-m", str(timeout), "--socks5-hostname",
-                            TOR_PROXY, "--proto", "=https", "--proto-redir", "=https",
+        # useful when the direct egress path is flaky. Random SOCKS
+        # isolation credentials land the retry on a fresh Tor circuit:
+        # upstream 404/403 bursts are often exit-IP-shaped (measured
+        # 2026-12-12: FxEmbed statuses 404 on one exit, 200 on another).
+        if "://" in TOR_PROXY:
+            proxy_arg = ["--proxy", TOR_PROXY]
+        else:
+            proxy_arg = ["--proxy", f"socks5h://{os.urandom(4).hex()}:x@{TOR_PROXY}"]
+        p = subprocess.run(["curl", "-s", "-m", str(timeout)] + proxy_arg +
+                           ["--proto", "=https", "--proto-redir", "=https",
                             "--max-filesize", str(MAX_BODY),
                             "-A", UA, "-w", "\n%{http_code}", url],
                            capture_output=True, timeout=timeout + 10)
         body, _, code = p.stdout.rpartition(b"\n")
         if p.returncode != 0 or not code.strip().isdigit() or int(code) >= 400:
-            raise
+            # Re-raise the direct error (a _TruncatedBody keeps its
+            # partial bytes for callers that can salvage).
+            raise direct_err
         return int(code), body
 
 
@@ -431,36 +483,150 @@ def cmd_comments(args):
 
 # ---------------- scrape ----------------
 
+def _salvage_statuses(raw):
+    """Salvage complete status objects from a truncated FxEmbed body.
+
+    FxEmbed /2/profile/statuses responses for big accounts can be cut
+    mid-JSON (connection closed early; measured 2026-12-12 on
+    elonmusk/NASA/jack: JSONDecodeError at 32KB-103KB). The complete
+    objects already received are still usable: locate the "results"
+    array and raw_decode one object at a time until the cut point.
+    Returns (results, cursor_bottom_or_None). Never raises.
+    """
+    try:
+        text = raw.decode("utf-8", "replace")
+    except Exception:
+        return [], None
+    m = re.search(r'"results"\s*:\s*\[', text)
+    if not m:
+        return [], None
+    dec = json.JSONDecoder()
+    out, i, n = [], m.end(), len(text)
+    while i < n:
+        while i < n and text[i] in " \t\r\n,":
+            i += 1
+        if i >= n or text[i] == "]":
+            break
+        try:
+            obj, j = dec.raw_decode(text, i)
+        except Exception:
+            break  # cut point reached; keep what decoded cleanly
+        if isinstance(obj, dict):
+            out.append(obj)
+        i = j
+    cursor = None
+    cm = re.search(r'"cursor"\s*:\s*\{[^}]*"bottom"\s*:\s*"([^"]+)"', text)
+    if cm:
+        cursor = cm.group(1)
+    return out, cursor
+
+
+def _fx_statuses_page(url):
+    """One FxEmbed statuses page. Returns (batch, cursor, salvaged).
+
+    Falls back to salvage parsing when the body is truncated JSON;
+    raises only when neither a clean parse nor salvage yields data.
+    """
+    try:
+        _, raw = http_get(url)
+    except _TruncatedBody as tb:
+        batch, cursor = _salvage_statuses(tb.body)
+        if batch:
+            return batch, cursor, True
+        raise
+    try:
+        d = json.loads(raw.decode("utf-8", "replace"))
+    except Exception:
+        batch, cursor = _salvage_statuses(raw)
+        if batch:
+            return batch, cursor, True
+        raise
+    return (d.get("results") or []), ((d.get("cursor") or {}).get("bottom")), False
+
+
 def scrape_fxembed(handle, count, include_replies):
     posts, cursor = [], None
+    seen_ids = set()
     max_pages = count // 10 + 10
     pages = 0
+    page_size = min(50, count + 10)
     while len(posts) < count and pages < max_pages:
         pages += 1
         before = len(posts)
-        q = {"count": min(50, count - len(posts) + 10), "with_replies": "1"}
-        if cursor:
-            q["cursor"] = cursor
-        url = f"{FX2}/profile/{handle}/statuses?{urllib.parse.urlencode(q)}"
-        try:
-            d = http_json(url)
-        except urllib.error.HTTPError:
-            # FxEmbed statuses throws transient 404s upstream (observed
-            # 2026-12-10); one retry, then the caller falls to RSSHub.
-            time.sleep(3)
-            d = http_json(url)
-        batch = d.get("results") or []
+        batch, new_cursor, salvaged = [], None, False
+        last_err = None
+        # Adaptive page size: a failed/truncated page retries smaller
+        # (50 -> 25 -> 12 -> 6) instead of failing the whole scrape.
+        size = min(page_size, count - len(posts) + 10)
+        for attempt in range(6):
+            q = {"count": max(5, size), "with_replies": "1"}
+            if cursor:
+                q["cursor"] = cursor
+            url = f"{FX2}/profile/{handle}/statuses?{urllib.parse.urlencode(q)}"
+            try:
+                batch, new_cursor, salvaged = _fx_statuses_page(url)
+                last_err = None
+                break
+            except urllib.error.HTTPError:
+                # FxEmbed statuses throws transient 404s upstream
+                # (observed 2026-12-10; bursts can outlast a short
+                # retry window, measured 2026-12-12). Back off and
+                # shrink the page; each http_get retry via Tor lands
+                # on a fresh circuit.
+                last_err = sys.exc_info()[1]
+                time.sleep(min(3 + attempt * 3, 15))
+                size = max(5, size // 2)
+            except Exception as e:
+                last_err = e
+                size = max(5, size // 2)
+                time.sleep(1)
+        if last_err is not None:
+            if posts:
+                print(f"[xkit] fxembed statuses: page failed after retries "
+                      f"({str(last_err)[:120]}); keeping {len(posts)} posts "
+                      f"already fetched", file=sys.stderr)
+                break
+            raise last_err
+        if salvaged:
+            print(f"[xkit] fxembed statuses: salvaged {len(batch)} complete "
+                  f"items from a truncated page for @{handle}", file=sys.stderr)
+            page_size = max(10, page_size // 2)  # smaller pages truncate less
+            if not new_cursor and len(posts) + len(batch) < count:
+                # The cursor sits at the end of the body and was cut
+                # off; refetch the same page at shrinking sizes until
+                # one arrives whole (or salvages a cursor) and
+                # pagination can continue.
+                refetch_size = size
+                for _ in range(3):
+                    refetch_size = max(5, refetch_size // 2)
+                    q = {"count": refetch_size, "with_replies": "1"}
+                    if cursor:
+                        q["cursor"] = cursor
+                    try:
+                        batch2, cursor2, _ = _fx_statuses_page(
+                            f"{FX2}/profile/{handle}/statuses?"
+                            f"{urllib.parse.urlencode(q)}")
+                    except Exception:
+                        break  # keep the salvaged items; pagination ends
+                    if batch2:
+                        batch, new_cursor = batch2, cursor2
+                    if new_cursor or refetch_size <= 5:
+                        break
         if not batch:
             break
         for s in batch:
-            if s.get("type") not in (None, "status"):
+            if not isinstance(s, dict) or s.get("type") not in (None, "status"):
+                continue
+            sid = str(s.get("id") or "")
+            if sid and sid in seen_ids:
                 continue
             if not include_replies:
                 reply_to = (s.get("replying_to") or {}).get("screen_name")
                 if reply_to and reply_to.lower() != handle.lower():
                     continue
+            if sid:
+                seen_ids.add(sid)
             posts.append(s)
-        new_cursor = ((d.get("cursor") or {}).get("bottom"))
         if not new_cursor or new_cursor == cursor or len(posts) == before:
             break  # no cursor, cursor not advancing, or page added nothing
         cursor = new_cursor
@@ -1763,7 +1929,7 @@ def _tor_curl_post(url, payload, headers, timeout=30):
     cmd = ["curl", "-s", "-m", str(timeout), "--proto", "=https",
            "--max-filesize", str(MAX_BODY),
            "--proxy", f"socks5h://{cred}:x@{addr}",
-           "-X", "POST", url, "-A", "xkit/2.3",
+           "-X", "POST", url, "-A", "xkit/2.5",
            "-w", "\n%{http_code}"]
     for h in headers:
         cmd += ["-H", h]
@@ -1811,47 +1977,96 @@ def _index_url_post(url, title, snippet, date, engine):
 def search_tavily(query, count):
     """Tavily keyless search leg. Returns (posts, status).
 
-    status: ok / empty / 403 / fail / off. Never raises.
+    status: ok / empty / nostatus / empty-body / 403 / 429 / fail / off.
+    Never raises. "nostatus" means the endpoint answered with
+    results but none was an x.com status/article URL (generic
+    one-word queries match profile pages; measured 2026-12-12:
+    "bitcoin" -> 20 profile URLs, "bitcoin latest" -> 20 status
+    URLs), so the leg retries once with a "latest"-shaped query.
     """
     if os.environ.get("XKIT_TAVILY", "1") == "0":
         return [], "off"
-    payload = {"query": query,
-               "max_results": min(max(count * 2, 10), 20),
-               "search_depth": "basic",
-               "include_domains": ["x.com"]}
     headers = ["Content-Type: application/json"]
     api_key = os.environ.get("XKIT_TAVILY_API_KEY", "")
     if api_key:
         headers.append(f"Authorization: Bearer {api_key}")
     else:
         headers.append("X-Tavily-Access-Mode: keyless")
-    challenged = False
-    for attempt in range(3):
-        code, body = _tor_curl_post(_TAVILY_URL, payload, headers)
-        if code == 200:
-            try:
-                d = json.loads(body)
-            except Exception:
+
+    def run_query(q):
+        """Returns (posts, n_results, outcome) for one query string."""
+        payload = {"query": q,
+                   "max_results": min(max(count * 2, 10), 20),
+                   "search_depth": "basic",
+                   "include_domains": ["x.com"]}
+        challenged = empty_body = limited = False
+        for attempt in range(3):
+            code, body = _tor_curl_post(_TAVILY_URL, payload, headers)
+            if code == 200:
+                if not body.strip():
+                    empty_body = True
+                    continue  # 200 + empty body: keyless throttle shape
+                try:
+                    d = json.loads(body)
+                except Exception:
+                    challenged = True
+                    continue
+                results = d.get("results") or []
+                posts = []
+                for r in results:
+                    p = _index_url_post(r.get("url", ""), r.get("title", ""),
+                                        r.get("content", ""),
+                                        r.get("published_date", ""), "tavily")
+                    if p:
+                        posts.append(p)
+                    if len(posts) >= count:
+                        break
+                return posts, len(results), "ok"
+            if code == 403:
                 challenged = True
-                continue
-            posts = []
-            for r in d.get("results") or []:
-                p = _index_url_post(r.get("url", ""), r.get("title", ""),
-                                    r.get("content", ""),
-                                    r.get("published_date", ""), "tavily")
-                if p:
-                    posts.append(p)
-                if len(posts) >= count:
-                    break
-            return posts, ("ok" if posts else "empty")
-        if code == 403:
-            challenged = True
-            continue  # fresh Tor circuit next attempt
-        print(f"[xkit] tavily: attempt {attempt + 1} http={code}", file=sys.stderr)
-    if challenged:
+                continue  # fresh Tor circuit next attempt
+            if code == 429:
+                limited = True
+                continue  # keyless quota is per-egress; new circuit may clear
+            print(f"[xkit] tavily: attempt {attempt + 1} http={code}",
+                  file=sys.stderr)
+        if empty_body:
+            return [], 0, "empty-body"
+        if limited:
+            return [], 0, "429"
+        return [], 0, ("403" if challenged else "fail")
+
+    posts, n_results, outcome = run_query(query)
+    if posts:
+        return posts, "ok"
+    if outcome == "ok" and n_results > 0:
+        # Endpoint fine, but every hit was a profile/search page.
+        if "latest" not in query.lower():
+            shaped, n2, outcome2 = run_query(query + " latest")
+            if shaped:
+                print(f"[xkit] tavily: query shaped to {query + ' latest'!r} "
+                      f"({n_results} profile-only hits -> {len(shaped)} posts)",
+                      file=sys.stderr)
+                return shaped, "ok"
+            if outcome2 == "ok":
+                n_results = max(n_results, n2)
+        print(f"[xkit] tavily: {n_results} results but 0 status/article "
+              f"URLs, leg skipped", file=sys.stderr)
+        return [], "nostatus"
+    if outcome == "ok":
+        return [], "empty"
+    if outcome == "empty-body":
+        print("[xkit] tavily: 200 with empty body on 3 circuits "
+              "(keyless channel throttled), leg skipped", file=sys.stderr)
+        return [], "empty-body"
+    if outcome == "403":
         print("[xkit] tavily: 403 persisted after 3 circuits, leg skipped",
               file=sys.stderr)
         return [], "403"
+    if outcome == "429":
+        print("[xkit] tavily: 429 keyless rate limit on 3 circuits, "
+              "leg skipped (set XKIT_TAVILY_API_KEY to lift)", file=sys.stderr)
+        return [], "429"
     print("[xkit] tavily: fetch failed, leg skipped", file=sys.stderr)
     return [], "fail"
 
@@ -2387,18 +2602,20 @@ def _trends24(region, count):
     path = f"{region}/" if region else ""
     _, raw = http_get(f"https://trends24.in/{path}", timeout=30)
     html_text = raw.decode("utf-8", "replace")
-    m = re.search(r"<ol class=trend-card__list>(.*?)</ol>", html_text, re.S)
-    if not m:
-        return []
-    out = []
-    for li in re.findall(r"<li>(.*?)</li>", m.group(1), re.S):
-        a = re.search(r"class=trend-link[^>]*>([^<]+)</a>", li)
+    # Attribute quoting/order on the list element has flipped before;
+    # accept quoted or unquoted class values and extra attributes.
+    m = re.search(r"<ol[^>]*trend-card__list[^>]*>(.*?)</ol>", html_text, re.S)
+    scope = m.group(1) if m else html_text  # fall back to whole-page scan
+    out, seen = [], set()
+    for li in re.findall(r"<li[^>]*>(.*?)</li>", scope, re.S):
+        a = re.search(r"trend-link[^>]*>([^<]+)</a>", li)
         if not a:
             continue
         name = _clean(_html.unescape(a.group(1)))[:120]
-        if not name:
+        if not name or name in seen:
             continue
-        vm = re.search(r"data-count=(\d+)", li)
+        seen.add(name)
+        vm = re.search(r"data-count=\"?(\d+)", li)
         out.append({"name": name, "context": "",
                     "volume": int(vm.group(1)) if vm else None})
         if len(out) >= count:
@@ -2422,10 +2639,19 @@ def _getdaytrends(region, count):
         r'<th[^>]*class="[^"]*\bpos\b[^"]*"[^>]*>.*?</th>\s*'
         r'<td[^>]*class="[^"]*\bmain\b[^"]*"[^>]*>\s*<a[^>]*>([^<]+)</a>(.*?)</td>',
         re.S)
+    loose = False
+    if not row_re.search(html_text):
+        # Markup drift fallback: any table cell whose link is followed
+        # by a "NNN tweets" volume span in the same cell.
+        row_re = re.compile(
+            r'<td[^>]*>\s*<a[^>]*>([^<]+)</a>(.*?)</td>', re.S)
+        loose = True
     for m in row_re.finditer(html_text):
         name = _clean(_html.unescape(m.group(1)))[:120]
         if not name:
             continue
+        if loose and "tweets" not in m.group(2):
+            continue  # nav/footer cells carry no volume span
         vm = re.search(r'<span[^>]*class="[^"]*\bsmall\b[^"]*"[^>]*>([^<]+)</span>',
                        m.group(2))
         volume = None
@@ -2447,57 +2673,67 @@ def cmd_trends(args):
         sys.exit(2)
     source = f"trends24:{region or 'worldwide'}" if region else "fxembed"
     trends = []
-    errors = []
+    leg_status = []  # one entry per leg tried: "name: ok N" / "empty" / error
+
+    def try_leg(name, fn):
+        try:
+            items = fn()
+        except Exception as e:
+            leg_status.append(f"{name}: {type(e).__name__}: {str(e)[:100]}")
+            return []
+        leg_status.append(f"{name}: {len(items)} trends" if items
+                          else f"{name}: empty (0 trends)")
+        return items
+
+    def prefer_longer(items, label):
+        nonlocal trends, source
+        if len(items) > len(trends):
+            trends, source = items, label
+
     if region:
-        try:
-            trends = _trends24(region, count)
-        except Exception as e:
-            errors.append(f"trends24: {str(e)[:120]}")
-        if len(trends) < min(count, 10):
-            # trends24 failed or came back short: getdaytrends fallback.
-            try:
-                alt = _getdaytrends(region, count)
-            except Exception as e:
-                errors.append(f"getdaytrends: {str(e)[:120]}")
-                alt = []
-            if len(alt) > len(trends):
-                trends = alt
-                source = f"getdaytrends:{region}"
-    else:
-        try:
-            trends = _fx_trends(count)
+        trends = try_leg(f"trends24:{region}", lambda: _trends24(region, count))
+        if trends:
+            source = f"trends24:{region}"
+        if len(trends) < count:
+            # trends24 failed, empty, or short: getdaytrends fallback.
+            prefer_longer(try_leg(f"getdaytrends:{region}",
+                                  lambda: _getdaytrends(region, count)),
+                          f"getdaytrends:{region}")
+        if not trends:
+            # Both region legs empty: serve the worldwide board rather
+            # than nothing, labeled as the fallback it is.
+            prefer_longer(try_leg("trends24:worldwide",
+                                  lambda: _trends24("", count)),
+                          "trends24:worldwide (region legs empty)")
             if not trends:
-                trends = _fx_trends(count)  # documented occasional empty reply
-        except Exception as e:
-            errors.append(f"fxembed: {str(e)[:120]}")
-        if len(trends) < 10:
-            # FxEmbed sometimes returns a short list; trends24 carries a
-            # fuller board, so prefer whichever is longer.
-            try:
-                alt = _trends24("", count)
-            except Exception as e:
-                errors.append(f"trends24: {str(e)[:120]}")
-                alt = []
-            if len(alt) > len(trends):
-                trends = alt
-                source = "trends24:worldwide"
-        if len(trends) < min(count, 10):
-            try:
-                alt = _getdaytrends("", count)
-            except Exception as e:
-                errors.append(f"getdaytrends: {str(e)[:120]}")
-                alt = []
-            if len(alt) > len(trends):
-                trends = alt
-                source = "getdaytrends:worldwide"
-    if errors:
-        for err in errors:
-            print(f"[xkit] trends source note: {err}", file=sys.stderr)
-    if not trends and errors:
-        print("[xkit] trends failed: " + "; ".join(errors)[:300])
-        sys.exit(3)
+                prefer_longer(try_leg("getdaytrends:worldwide",
+                                      lambda: _getdaytrends("", count)),
+                              "getdaytrends:worldwide (region legs empty)")
+    else:
+        trends = try_leg("fxembed", lambda: _fx_trends(count))
+        if not trends:
+            # FxEmbed /2/trends has returned well-formed but empty
+            # replies (200 + trends=[]; measured 2026-12-12); one
+            # retry covers the transient case, then fall through.
+            trends = try_leg("fxembed(retry)", lambda: _fx_trends(count))
+            if trends:
+                source = "fxembed"
+        if len(trends) < count:
+            # FxEmbed sometimes returns a short list; trends24 carries
+            # a fuller board, so prefer whichever is longer.
+            prefer_longer(try_leg("trends24:worldwide",
+                                  lambda: _trends24("", count)),
+                          "trends24:worldwide")
+        if len(trends) < count:
+            prefer_longer(try_leg("getdaytrends:worldwide",
+                                  lambda: _getdaytrends("", count)),
+                          "getdaytrends:worldwide")
+    for st in leg_status:
+        print(f"[xkit] trends leg: {st}", file=sys.stderr)
     if not trends:
-        print("[xkit] no trends returned")
+        print("[xkit] trends failed: every leg returned nothing")
+        for st in leg_status:
+            print(f"[xkit]   leg {st}")
         sys.exit(3)
     state = _load_state(_state_path(args))
     snap = (state.get("trends") or {}).get(source) or {}
@@ -2706,8 +2942,16 @@ def cmd_status(args):
     def tavily_probe():
         if os.environ.get("XKIT_TAVILY", "1") == "0":
             return False, "disabled (XKIT_TAVILY=0)"
-        posts, st = search_tavily("bitcoin", 3)
-        return bool(posts), f"{len(posts)} x.com results keyless via Tor" if posts else f"leg status={st}"
+        # Phrase query: one-word probes ("bitcoin") match profile
+        # pages only and read as a false DOWN (measured 2026-12-12).
+        posts, st = search_tavily("AI agents", 3)
+        detail = (f"{len(posts)} x.com results keyless via Tor" if posts else
+                  {"nostatus": "endpoint ok, 0 status URLs in results",
+                   "empty-body": "200 empty body (keyless throttled)",
+                   "empty": "endpoint ok, 0 results",
+                   "403": "403 on 3 Tor circuits",
+                   "429": "429 keyless rate limit (XKIT_TAVILY_API_KEY lifts it)"}.get(st, f"leg status={st}"))
+        return bool(posts), detail
     probe("tavily-search", tavily_probe)
     def you_probe():
         if os.environ.get("XKIT_YOU", "1") == "0":
@@ -2728,6 +2972,16 @@ def cmd_status(args):
                   f"{len(cands)} candidates, mode={meta.get('mode', '?')}")
         return bool(usable), detail
     probe("nitter-pool", pool_probe)
+    def fx_trends_probe():
+        items = _fx_trends(5)
+        return bool(items), (f"{len(items)} worldwide trends" if items else
+                             "200 but 0 trends (upstream empty; "
+                             "trends24/getdaytrends legs carry the board)")
+    probe("fxembed-trends", fx_trends_probe)
+    def t24_probe():
+        items = _trends24("", 5)
+        return bool(items), f"{len(items)} worldwide trends"
+    probe("trends24", t24_probe)
     def gdt_probe():
         items = _getdaytrends("", 5)
         return bool(items), f"{len(items)} worldwide trends (fallback board)"
