@@ -1756,7 +1756,7 @@ def _sp_fetch(url, jar, cred, timeout=15, post_fields=None):
     The Anubis pass-challenge hop only works when curl follows the redirect
     itself, so -L stays; it is fenced with --proto-redir=https and
     --max-redirs=3, and the effective URL is checked against the startpage
-    host afterwards. Residual risk (documented in PATCHES.md): a 30x to an
+    host afterwards. Residual risk: a 30x to an
     internal *https* host would already have been issued before we can
     reject it — acceptable for a LAN-only service talking to one known
     upstream, and reported upstream instead of forked forever.
@@ -2012,7 +2012,7 @@ def _tor_curl_post(url, payload, headers, timeout=30):
     cmd = ["curl", "-s", "-m", str(timeout), "--proto", "=https",
            "--max-filesize", str(MAX_BODY),
            "--proxy", f"socks5h://{cred}:x@{addr}",
-           "-X", "POST", url, "-A", "xkit/2.5",
+           "-X", "POST", url, "-A", "xkit/2.6",
            "-w", "\n%{http_code}"]
     for h in headers:
         cmd += ["-H", h]
