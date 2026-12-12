@@ -33,6 +33,27 @@ class ExternalLinksTests(unittest.TestCase):
         self.assertNotIn("[link] https://x.com/", out)
 
 
+class ExternalLinksPrivacyTests(unittest.TestCase):
+    def test_internal_hosts_dropped(self):
+        text = ("a http://127.0.0.1/admin b http://192.168.1.1/router "
+                "c http://10.0.0.5/x d http://localhost:8080/x "
+                "e http://nas.local/x f http://intranet/x "
+                "g https://github.com/a/b")
+        self.assertEqual(xkit.external_links(text),
+                         ["https://github.com/a/b"])
+
+    def test_credentials_and_sensitive_params_stripped(self):
+        text = ("https://user:hunter2@example.com/path?token=abc123"
+                "&page=2&api_key=xyz#access_token=frag")
+        self.assertEqual(xkit.external_links(text),
+                         ["https://example.com/path?page=2"])
+
+    def test_normal_link_unchanged(self):
+        text = "ver https://example.com:8443/a/b?x=1&y=2 fin"
+        self.assertEqual(xkit.external_links(text),
+                         ["https://example.com:8443/a/b?x=1&y=2"])
+
+
 if __name__ == "__main__":
     unittest.main()
 
