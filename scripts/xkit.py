@@ -364,6 +364,34 @@ def _media_url(value):
     return ""
 
 
+_LINK_RE = re.compile(r"https?://[^\s<>\"'\])]+")
+_X_HOSTS = {"x.com", "www.x.com", "twitter.com", "www.twitter.com",
+            "pbs.twimg.com", "video.twimg.com", "abs.twimg.com"}
+
+
+def external_links(text, cap=10):
+    """External URLs in a post, deduped in order, X/media hosts excluded.
+
+    Agents reading a post usually need the linked repo/article; listing
+    it separately avoids scraping it out of the untrusted text block.
+    Links are still untrusted data: printed, never fetched here.
+    """
+    links, seen = [], set()
+    for raw in _LINK_RE.findall(str(text or "")):
+        link = _clean(raw.rstrip(".,;:!?"))
+        try:
+            host = (urllib.parse.urlparse(link).hostname or "").lower()
+        except ValueError:
+            continue  # malformed literal (e.g. truncated IPv6) in post text
+        if not host or host in _X_HOSTS or link in seen:
+            continue
+        seen.add(link)
+        links.append(link)
+        if len(links) >= cap:
+            break
+    return links
+
+
 def print_status_full(s):
     print(status_line(s))
     a = (s.get("author") or {}).get("screen_name") or "i"
@@ -382,6 +410,8 @@ def print_status_full(s):
         u = _media_url(v.get("url", ""))
         if u:
             print(f"    [video] {u}")
+    for link in external_links(s.get("text")):
+        print(f"    [link] {link}")
     q = s.get("quote")
     if q:
         print("    quoted:")
@@ -441,6 +471,7 @@ def cmd_comments(args):
         print(f"error: could not parse a tweet id from: {args.url!r}")
         sys.exit(2)
     replies, root, cursor, pages = [], None, None, 0
+    thread_ids = set()
     try:
         while len(replies) < args.count and pages < args.pages:
             q = {"count": min(50, args.count - len(replies))}
@@ -450,6 +481,8 @@ def cmd_comments(args):
             if root is None:
                 root = d.get("status")
                 thread = d.get("thread") or []
+                shown_ids = {_sid(s.get("id")) for s in thread[:args.count]}
+                thread_ids = shown_ids - {"?"}
                 if thread:
                     shown = thread[:args.count]
                     print(f"--- thread ({len(shown)} of {len(thread)}) ---")
@@ -466,7 +499,8 @@ def cmd_comments(args):
     except Exception as e:
         print(f"[xkit] fxembed conversation failed: {str(e)[:160]}", file=sys.stderr)
     if replies:
-        if root:
+        if root and (_sid(root.get("id")) == "?"
+                     or _sid(root.get("id")) not in thread_ids):
             print(f"### ROOT POST: {status_line(root)}\n")
         print(f"--- replies ({len(replies[:args.count])} shown, {pages} page(s)) ---")
         for s in replies[:args.count]:
