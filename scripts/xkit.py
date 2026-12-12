@@ -376,6 +376,36 @@ def _media_url(value):
 _LINK_RE = re.compile(r"https?://[^\s<>\"'\])]+")
 _X_HOSTS = {"x.com", "www.x.com", "twitter.com", "www.twitter.com",
             "pbs.twimg.com", "video.twimg.com", "abs.twimg.com"}
+_SENSITIVE_PARAMS = {"token", "access_token", "api_key", "apikey", "key",
+                     "password", "secret", "auth", "session", "cookie"}
+
+
+def _clean_external_link(link):
+    """Privacy-clean one external URL, or return "" to drop it.
+
+    Internal hosts (loopback/private/link-local IPs, localhost, dotless
+    names, *.local/*.lan/*.internal/*.home.arpa) are dropped entirely:
+    reprinting them invites an agent to fetch LAN targets. Embedded
+    credentials (userinfo), sensitive query parameters and the fragment
+    (which can carry e.g. #access_token=...) are stripped so secrets in a
+    post are not echoed into agent context/logs as a clean-looking link.
+    """
+    try:
+        u = urllib.parse.urlparse(link)
+        host = (u.hostname or "").lower()
+        port = u.port
+    except ValueError:
+        return ""  # malformed literal (e.g. truncated IPv6, bad port)
+    if not host or host in _X_HOSTS or not _host_is_public(u.netloc):
+        return ""
+    netloc = f"[{host}]" if ":" in host else host
+    if port:
+        netloc = f"{netloc}:{port}"
+    params = [(k, v) for k, v in urllib.parse.parse_qsl(
+        u.query, keep_blank_values=True)
+        if k.lower() not in _SENSITIVE_PARAMS]
+    return urllib.parse.urlunparse(
+        (u.scheme, netloc, u.path, "", urllib.parse.urlencode(params), ""))
 
 
 def external_links(text, cap=10):
@@ -384,15 +414,13 @@ def external_links(text, cap=10):
     Agents reading a post usually need the linked repo/article; listing
     it separately avoids scraping it out of the untrusted text block.
     Links are still untrusted data: printed, never fetched here.
+    Internal hosts are dropped and credentials/sensitive parameters are
+    stripped (see _clean_external_link).
     """
     links, seen = [], set()
     for raw in _LINK_RE.findall(str(text or "")):
-        link = _clean(raw.rstrip(".,;:!?"))
-        try:
-            host = (urllib.parse.urlparse(link).hostname or "").lower()
-        except ValueError:
-            continue  # malformed literal (e.g. truncated IPv6) in post text
-        if not host or host in _X_HOSTS or link in seen:
+        link = _clean_external_link(_clean(raw.rstrip(".,;:!?")))
+        if not link or link in seen:
             continue
         seen.add(link)
         links.append(link)
