@@ -135,7 +135,7 @@ UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120 Sa
 TWEET_URL_RE = re.compile(r"(?:x|twitter)\.com/([A-Za-z0-9_]{1,20})/status/(\d{1,25})", re.I)
 
 MAX_BODY = 5_000_000  # hard cap on any HTTP response body (bytes)
-_CTRL_RE = re.compile(r"[\x00-\x1f\x7f]")
+_CTRL_RE = re.compile("[\\x00-\\x1f\\x7f\\u0085\\u2028\\u2029]")
 
 
 _DELIM_RE = re.compile(r"</?\s*untrusted_post[^>]*>", re.I)
@@ -259,7 +259,7 @@ def _fetch_via_child(url, timeout):
     # cannot be ended from the caller).
     try:
         p = subprocess.run(
-            [sys.executable, "-c", _FETCH_CHILD, os.path.abspath(__file__), url, str(timeout)],
+            [sys.executable, "-I", "-c", _FETCH_CHILD, os.path.abspath(__file__), url, str(timeout)],
             capture_output=True, timeout=timeout + 5)
     except subprocess.TimeoutExpired:
         raise TimeoutError("fetch exceeded overall deadline")
@@ -766,6 +766,36 @@ def _parse_nitter_search(html_text):
     return posts
 
 
+
+def _host_is_public(netloc):
+    """Refuse obviously-internal hosts before a request is issued.
+
+    The Nitter/SearXNG/RSSHub host lists are third-party data; without this
+    a hostile entry could point the fetcher at loopback or the LAN (blind
+    SSRF). Only literal IPs, dotless names and *.local/*.lan/*.internal are
+    refused; public hostnames are allowed (no DNS pinning check here).
+    """
+    import ipaddress
+    host = (netloc or "").rsplit("@", 1)[-1]
+    if host.startswith("["):            # [v6]:port
+        host = host[1:].split("]", 1)[0]
+    else:
+        host = host.split(":", 1)[0]
+    host = host.rstrip(".").lower()
+    if not host:
+        return False
+    try:
+        ip = ipaddress.ip_address(host)
+        return not (ip.is_private or ip.is_loopback or ip.is_link_local
+                    or ip.is_reserved or ip.is_multicast or ip.is_unspecified)
+    except ValueError:
+        pass
+    if "." not in host:
+        return False
+    return not any(host == d or host.endswith("." + d)
+                   for d in ("localhost", "local", "lan", "internal", "home.arpa"))
+
+
 def _curl_get(url, timeout=25):
     """curl fetch with redirect following; direct first, optional proxy retry.
 
@@ -775,15 +805,19 @@ def _curl_get(url, timeout=25):
     if TOR_PROXY:
         attempts.append((TOR_PROXY, timeout + 15))
     want_host = urllib.parse.urlparse(url).netloc
+    if not _host_is_public(want_host):
+        return 0, ""          # internal target: never issue the request (poisoned host list)
     last = (0, "")
     for proxy, tmo in attempts:
         cur = url
         for _hop in range(6):
             cmd = ["curl", "-s", "-m", str(tmo), "--proto", "=https",
+                   "--proto-redir", "=https", "--globoff",
                    "--max-filesize", str(MAX_BODY),
                    "-A", UA, "-w", "\n%{http_code} %{redirect_url}"]
             if proxy:
                 cmd += ["--socks5-hostname", proxy]
+            cmd.append("--")
             cmd.append(cur)
             try:
                 p = subprocess.run(cmd, capture_output=True, timeout=tmo + 10)
@@ -1713,28 +1747,41 @@ def _sp_tor_addr():
     return (os.environ.get("XKIT_STARTPAGE_TOR") or TOR_PROXY or "127.0.0.1:9050")
 
 
+_SP_HOST = "www.startpage.com"
+
+
 def _sp_fetch(url, jar, cred, timeout=15, post_fields=None):
     """One Startpage fetch via Tor with a shared cookie jar.
 
-    Returns (http_code, body_str). The same SOCKS isolation cred is
-    reused across the challenge, pass and page-2 requests so they
-    ride one Tor circuit.
+    The Anubis pass-challenge hop only works when curl follows the redirect
+    itself, so -L stays; it is fenced with --proto-redir=https and
+    --max-redirs=3, and the effective URL is checked against the startpage
+    host afterwards. Residual risk (documented in PATCHES.md): a 30x to an
+    internal *https* host would already have been issued before we can
+    reject it — acceptable for a LAN-only service talking to one known
+    upstream, and reported upstream instead of forked forever.
+    Returns (http_code, body_str).
     """
-    cmd = ["curl", "-s", "-L", "-m", str(timeout), "--proto", "=https",
+    cmd = ["curl", "-s", "-L", "--max-redirs", "3", "-m", str(timeout),
+           "--proto", "=https", "--proto-redir", "=https", "--globoff",
            "--max-filesize", str(MAX_BODY),
-           "--proxy", f"socks5h://{cred}:x@{_sp_tor_addr()}",
+           "--proxy", f"socks5h://{cred}:***@{_sp_tor_addr()}",
            "-A", UA, "-b", jar, "-c", jar,
-           "-w", "\n%{http_code}"]
+           "-w", "\n%{http_code} %{url_effective}"]
     if post_fields is not None:
         for k, v in post_fields:
             cmd += ["--data-urlencode", f"{k}={v}"]
+    cmd.append("--")
     cmd.append(url)
     try:
         p = subprocess.run(cmd, capture_output=True, timeout=timeout + 10)
     except Exception:
         return 0, ""
-    body, _, code_s = p.stdout.rpartition(b"\n")
+    body, _, tail = p.stdout.rpartition(b"\n")
+    code_s, _, eff = tail.decode("utf-8", "replace").partition(" ")
     code = int(code_s) if code_s.strip().isdigit() else 0
+    if urllib.parse.urlparse(eff.strip()).netloc != _SP_HOST:
+        return 0, ""
     return code, body.decode("utf-8", "replace")
 
 
@@ -1874,6 +1921,8 @@ def search_startpage(query, count):
                 difficulty = int(ch["rules"]["difficulty"])
                 cid = ch["challenge"]["id"]
                 random_data = ch["challenge"]["randomData"]
+                if not isinstance(random_data, str) or len(random_data) > 4096:
+                    raise ValueError("randomData too long")
             except Exception:
                 print("[xkit] startpage: challenge parse failed, leg skipped",
                       file=sys.stderr)
@@ -2599,10 +2648,28 @@ def _load_state(path):
 
 
 def _save_state(path, state):
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(state, f, ensure_ascii=False)
-    os.replace(tmp, path)
+    """Write state atomically: unique temp name + fsync + 0600 + replace.
+
+    The old `path + ".tmp"` collides between concurrent runs, and open()
+    follows a pre-existing symlink. mkstemp hands back a brand-new inode
+    (O_EXCL) and os.replace only swaps the directory entry, so a planted
+    symlink can never redirect the write.
+    """
+    d = os.path.dirname(os.path.abspath(path)) or "."
+    fd, tmp = tempfile.mkstemp(prefix=".xkit-state-", dir=d)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(state, f, ensure_ascii=False)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def _safe_url(value):
