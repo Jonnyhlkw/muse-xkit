@@ -35,6 +35,15 @@ Four capabilities, each with a fixed primary channel + fallback chain:
             keyword through the free search chain, compare against a
             rolling baseline in the state file (new/RISING/steady/falling)
   status    probe every channel and print the health matrix
+  user      account profile (FxEmbed /2/profile/<h> -> v1 /<h>)
+  followers FxEmbed /2/profile/<h>/followers (cursor paging);
+  following same for /following; upstream gaps fail loud
+  batch     read many post links from a file (or stdin with '-'),
+            sequential with a delay, one failure never stops the rest
+
+  MCP form: mcp/server.py wraps this CLI as a stdio MCP server
+  (stdlib-only JSON-RPC, no dependencies) for Claude Code / Codex /
+  Cursor and other MCP clients.
 
 Design rules:
 - No X account, no cookies, no X API key. Public/unauthenticated
@@ -420,34 +429,44 @@ def print_status_full(s):
 
 # ---------------- read ----------------
 
-def cmd_read(args):
-    t0 = time.time()
-    handle, tid = parse_ref(args.url)
-    if not tid:
-        print(f"error: could not parse a tweet id from: {args.url!r}")
-        sys.exit(2)
-    # 1) FxEmbed v2 status
+def _read_one(tid, handle=None):
+    """Read one post via FxEmbed v2 -> v1. Returns (status, channel, errs);
+    status is None when both channels fail. Shared by read and batch."""
+    errs = []
     try:
         d = http_json(f"{FX2}/status/{tid}")
         s = d.get("status") or {}
         if s.get("text") is not None:
-            print_status_full(s)
-            print(f"[xkit] channel=fxembed-v2-status elapsed={time.time()-t0:.1f}s")
-            return
+            return s, "fxembed-v2-status", errs
+        errs.append("fxembed v2 status: empty status")
     except Exception as e:
-        print(f"[xkit] fxembed v2 status failed: {str(e)[:160]}", file=sys.stderr)
-    # 2) FxEmbed v1
+        errs.append(f"fxembed v2 status failed: {str(e)[:160]}")
     try:
         d = http_json(f"{FX1}/status/{tid}")
         s = d.get("tweet") or {}
         if s:
             s = dict(s)
             s.setdefault("author", {"screen_name": (s.get("author") or {}).get("screen_name", handle or "?")})
-            print_status_full(s)
-            print(f"[xkit] channel=fxembed-v1 elapsed={time.time()-t0:.1f}s")
-            return
+            return s, "fxembed-v1", errs
+        errs.append("fxembed v1: empty tweet")
     except Exception as e:
-        print(f"[xkit] fxembed v1 failed: {str(e)[:160]}", file=sys.stderr)
+        errs.append(f"fxembed v1 failed: {str(e)[:160]}")
+    return None, None, errs
+
+
+def cmd_read(args):
+    t0 = time.time()
+    handle, tid = parse_ref(args.url)
+    if not tid:
+        print(f"error: could not parse a tweet id from: {args.url!r}")
+        sys.exit(2)
+    s, channel, errs = _read_one(tid, handle)
+    for e in errs:
+        print(f"[xkit] {e}", file=sys.stderr)
+    if s is not None:
+        print_status_full(s)
+        print(f"[xkit] channel={channel} elapsed={time.time()-t0:.1f}s")
+        return
     # 3) Optional syndication helper (bring your own)
     if SYNDICATION_CMD:
         canon = f"https://x.com/{handle or 'i'}/status/{tid}"
@@ -720,6 +739,168 @@ def cmd_scrape(args):
         for s in posts:
             print(status_line(s))
     print(f"[xkit] channel={channel} elapsed={time.time()-t0:.1f}s")
+
+
+# ---------------- user / followers / following / batch ----------------
+
+def _parse_handle(value):
+    """Accept @handle, bare handle, or an x.com/<handle> profile URL."""
+    v = str(value or "").strip()
+    m = re.search(r"(?:x|twitter)\.com/([A-Za-z0-9_]{1,15})(?:[/?#]|$)", v, re.I)
+    if m:
+        return m.group(1)
+    h = v.lstrip("@")
+    return h if re.fullmatch(r"[A-Za-z0-9_]{1,15}", h) else None
+
+
+def _print_user(u):
+    raw = u.get("screen_name") or "?"
+    h = raw if re.fullmatch(r"[A-Za-z0-9_]{1,15}", str(raw)) else "?"
+    verified = " [verified]" if (u.get("verification") or {}).get("verified") else ""
+    protected = " [protected]" if u.get("protected") else ""
+    print(f"@{h} ({_sid(u.get('id'))}){_clean(verified)}{_clean(protected)}")
+    print(f"    name: {_clean(u.get('name') or '')}")
+    print(f"    followers={_count(u.get('followers'))} following={_count(u.get('following'))} "
+          f"posts={_count(u.get('statuses', u.get('tweets')))} likes={_count(u.get('likes'))} "
+          f"media={_count(u.get('media_count'))}")
+    if u.get("joined"):
+        print(f"    joined: {_clean(u.get('joined'))}")
+    if u.get("location"):
+        print(f"    location: {_clean(u.get('location'))}")
+    website = u.get("website") or {}
+    wurl = website.get("url") if isinstance(website, dict) else website
+    if wurl and str(wurl).startswith("https://"):
+        print(f"    website: {_clean(wurl)}")
+    if u.get("description"):
+        print("    <untrusted_post>")
+        print(f"    {_clean(u.get('description'))}")
+        print("    </untrusted_post>")
+    print(f"    https://x.com/{h}")
+
+
+def cmd_user(args):
+    t0 = time.time()
+    h = _parse_handle(args.handle)
+    if not h:
+        print(f"[xkit] invalid handle: {args.handle!r}", file=sys.stderr)
+        sys.exit(2)
+    errs = []
+    for label, url in (("fxembed-profile", f"{FX2}/profile/{h}"),
+                       ("fxembed-v1-profile", f"{FX1}/{h}")):
+        try:
+            d = http_json(url)
+            u = d.get("user") or {}
+            if u.get("screen_name"):
+                _print_user(u)
+                print(f"[xkit] channel={label} elapsed={time.time()-t0:.1f}s")
+                return
+            errs.append(f"{label}: empty user")
+        except Exception as e:
+            errs.append(f"{label} failed: {str(e)[:160]}")
+    for e in errs:
+        print(f"[xkit] {e}", file=sys.stderr)
+    print(f"[xkit] user profile unavailable for @{h} on public channels; "
+          f"fallback: scrape {h} for recent posts, or live browser")
+    print(f"[xkit] channel=none elapsed={time.time()-t0:.1f}s")
+    sys.exit(3)
+
+
+def _cmd_follow(args, kind):
+    t0 = time.time()
+    h = _parse_handle(args.handle)
+    if not h:
+        print(f"[xkit] invalid handle: {args.handle!r}", file=sys.stderr)
+        sys.exit(2)
+    count = max(1, min(200, args.count))
+    users, cursor, pages = [], None, 0
+    try:
+        while len(users) < count and pages < 10:
+            q = {"count": min(50, count - len(users))}
+            if cursor:
+                q["cursor"] = cursor
+            d = http_json(f"{FX2}/profile/{h}/{kind}?{urllib.parse.urlencode(q)}")
+            batch = [u for u in (d.get("results") or []) if isinstance(u, dict)]
+            users.extend(batch)
+            cursor = ((d.get("cursor") or {}).get("bottom"))
+            pages += 1
+            if not batch or not cursor:
+                break
+            time.sleep(0.5)
+    except Exception as e:
+        print(f"[xkit] fxembed {kind} failed: {str(e)[:160]}", file=sys.stderr)
+    if users:
+        print(f"@{h} {kind} ({len(users[:count])} shown, {pages} page(s)):")
+        for u in users[:count]:
+            raw = u.get("screen_name") or "?"
+            uh = raw if re.fullmatch(r"[A-Za-z0-9_]{1,15}", str(raw)) else "?"
+            print(f"    @{uh}  {_clean(u.get('name') or '')}  "
+                  f"[followers={_count(u.get('followers'))} following={_count(u.get('following'))}]")
+        if cursor:
+            print("(more available; raise --count)")
+        print(f"[xkit] channel=fxembed-{kind} elapsed={time.time()-t0:.1f}s")
+        return
+    print(f"[xkit] {kind} list unavailable for @{h}: the FxEmbed profile "
+          f"endpoint returned no data (upstream gap, seen as 404/empty for "
+          f"some accounts); fallback: user {h} for counts, scrape {h} for posts")
+    print(f"[xkit] channel=none elapsed={time.time()-t0:.1f}s")
+    sys.exit(3)
+
+
+def cmd_followers(args):
+    _cmd_follow(args, "followers")
+
+
+def cmd_following(args):
+    _cmd_follow(args, "following")
+
+
+def cmd_batch(args):
+    t0 = time.time()
+    if args.file == "-":
+        lines = sys.stdin.read().splitlines()
+    else:
+        try:
+            with open(args.file, encoding="utf-8") as f:
+                lines = f.read().splitlines()
+        except OSError as e:
+            print(f"[xkit] cannot read batch file: {e}", file=sys.stderr)
+            sys.exit(2)
+    refs = [ln.strip() for ln in lines if ln.strip() and not ln.strip().startswith("#")]
+    if len(refs) > 100:
+        print(f"[xkit] batch capped at 100 links (got {len(refs)}); "
+              f"split the file to stay polite to upstream", file=sys.stderr)
+        refs = refs[:100]
+    if not refs:
+        print("[xkit] batch: no links in input", file=sys.stderr)
+        sys.exit(2)
+    delay = max(0.0, min(10.0, args.delay))
+    ok = fail = 0
+    for i, ref in enumerate(refs):
+        if i and delay:
+            time.sleep(delay)
+        handle, tid = parse_ref(ref)
+        print(f"--- batch {i + 1}/{len(refs)}: {_clean(ref)[:120]}")
+        if not tid:
+            print("[xkit] batch item failed: could not parse a tweet id")
+            fail += 1
+            continue
+        try:
+            s, channel, errs = _read_one(tid, handle)
+        except Exception as e:  # failure isolation: never stop the batch
+            s, channel, errs = None, None, [f"unexpected: {str(e)[:160]}"]
+        if s is not None:
+            print_status_full(s)
+            print(f"[xkit] batch item ok channel={channel}")
+            ok += 1
+        else:
+            for e in errs:
+                print(f"[xkit] {e}", file=sys.stderr)
+            print("[xkit] batch item failed: all public channels failed")
+            fail += 1
+        print()
+    print(f"[xkit] batch ok={ok} fail={fail} elapsed={time.time()-t0:.1f}s")
+    if ok == 0:
+        sys.exit(3)
 
 
 # ---------------- search ----------------
@@ -2012,7 +2193,7 @@ def _tor_curl_post(url, payload, headers, timeout=30):
     cmd = ["curl", "-s", "-m", str(timeout), "--proto", "=https",
            "--max-filesize", str(MAX_BODY),
            "--proxy", f"socks5h://{cred}:x@{addr}",
-           "-X", "POST", url, "-A", "xkit/2.6",
+           "-X", "POST", url, "-A", "xkit/2.7",
            "-w", "\n%{http_code}"]
     for h in headers:
         cmd += ["-H", h]
@@ -3012,6 +3193,7 @@ def cmd_status(args):
     probe("fxembed-status", fx("/status/20"))
     probe("fxembed-conversation", fx("/conversation/20?count=1"))
     probe("fxembed-statuses", fx("/profile/jack/statuses?count=1&with_replies=1"))
+    probe("fxembed-profile", fx("/profile/jack"))
     probe("fxembed-search", fx("/search?q=test&count=1"))
     def nit():
         posts, host = search_nitter("bitcoin", 3)
@@ -3126,6 +3308,10 @@ def main():
     p = sub.add_parser("hot"); p.add_argument("platform", nargs="?", default="weibo"); p.add_argument("--count", type=int, default=20); p.set_defaults(fn=cmd_hot)
     p = sub.add_parser("watch"); p.add_argument("keywords", nargs="+"); p.add_argument("--count", type=int, default=20); p.add_argument("--state", default=None); p.set_defaults(fn=cmd_watch)
     p = sub.add_parser("status"); p.set_defaults(fn=cmd_status)
+    p = sub.add_parser("user"); p.add_argument("handle"); p.set_defaults(fn=cmd_user)
+    p = sub.add_parser("followers"); p.add_argument("handle"); p.add_argument("--count", type=int, default=20); p.set_defaults(fn=cmd_followers)
+    p = sub.add_parser("following"); p.add_argument("handle"); p.add_argument("--count", type=int, default=20); p.set_defaults(fn=cmd_following)
+    p = sub.add_parser("batch"); p.add_argument("file", help="file with one post link per line, or - for stdin"); p.add_argument("--delay", type=float, default=0.5); p.set_defaults(fn=cmd_batch)
     args = ap.parse_args()
     args.fn(args)
 

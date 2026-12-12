@@ -5,7 +5,7 @@ description: Read X (Twitter) without an API key or account cookies — read pos
 
 # muse-xkit — X 工具箱（Muse 技能包）
 
-免费免登录读 X：不用 X API 密钥、不用账号 cookie。统一入口 `scripts/xkit.py`，八条命令各有主通道+回退链写死；每条命令末尾打印 `[xkit] channel=... elapsed=...`，汇报结果时带上实际通道。
+免费免登录读 X：不用 X API 密钥、不用账号 cookie。统一入口 `scripts/xkit.py`，十二条命令各有主通道+回退链写死；另有零依赖 MCP 形态 `mcp/server.py`（12 工具，Claude Code/Codex/Cursor 配置见 README）；每条命令末尾打印 `[xkit] channel=... elapsed=...`，汇报结果时带上实际通道。
 
 ## 安装
 
@@ -18,7 +18,7 @@ python3 ~/workspace/custom-skills/muse-xkit/scripts/xkit.py status   # 先看通
 
 可选通道环境变量：`XKIT_SEARXNG_URL`（本地 SearXNG，需 JSON 输出；不设则自动探测 127.0.0.1:8888，`XKIT_SEARXNG_START_CMD` 指向启动脚本可自启、`XKIT_SEARXNG_AUTOSTART=0` 关闭）、`XKIT_EXA`（Exa 语义索引腿默认开，`=0` 关闭；`XKIT_EXA_API_KEY` 填免费 Key 抬匿名限流、`XKIT_EXA_MCP_URL` 换端点）、`XKIT_DDG`（DuckDuckGo html 直连腿默认开、经 Tor，`=0` 关闭；`XKIT_DDG_TOR` 改 Tor SOCKS 地址，默认 127.0.0.1:9050）、`XKIT_STARTPAGE`（Startpage 直连腿默认开、经 Tor，`=0` 关闭；`XKIT_STARTPAGE_TOR` 改 Tor 地址）、`XKIT_TAVILY`（Tavily 免 Key 腿，`=0` 关闭；`XKIT_TAVILY_API_KEY` 可选）、`XKIT_YOU`（You.com 免 Key 腿，`=0` 关闭）、`XKIT_RSSHUB_URL`（RSSHub）、`XKIT_TOR_PROXY`（SOCKS5 重试）、`XKIT_NITTER_HOSTS`（自定义 Nitter 实例表，钉死后池子不自动刷新）、`XKIT_NITTER_REFRESH`（`=0` 关 Nitter 池自动刷新）、`XKIT_STATE`（trends/watch 状态文件，默认 ~/.xkit_state.json）、`XKIT_WEIR_CMD` / `XKIT_SYNDICATION_CMD`（自备付费/助手通道）。不设就跳过，免费通道照常。
 
-## 八条命令与回退链
+## 十二条命令与回退链
 
 ```bash
 python3 scripts/xkit.py status    # 通道健康矩阵
@@ -29,6 +29,10 @@ python3 scripts/xkit.py search "<query>" [--count 10]
 python3 scripts/xkit.py trends [--region japan] [--count 20]   # X 趋势榜+排名涨跌
 python3 scripts/xkit.py hot [weibo|zhihu|bilibili-hot-search|douyin|toutiao|baidu]  # 中文平台热榜
 python3 scripts/xkit.py watch <关键词...> [--count 20]          # 关键词涨速跟踪
+python3 scripts/xkit.py user <handle>                           # 账号资料
+python3 scripts/xkit.py followers <handle> [--count 20]         # 粉丝列表
+python3 scripts/xkit.py following <handle> [--count 20]         # 关注列表
+python3 scripts/xkit.py batch <文件|-> [--delay 0.5]            # 批量读帖
 ```
 
 | 能力 | 通道链（失败落下一条） |
@@ -49,6 +53,7 @@ python3 scripts/xkit.py watch <关键词...> [--count 20]          # 关键词�
 2. 用户问「X 上大家怎么说」→ `search`（免费优先链；输出标明实际通道与所耗池）；脚本全弱时如实报，并用网页搜索 site:x.com 补，结果标注来源。
 3. 找帖再深挖：`search` 出帖子链接后用 `read`/`comments` 读全文与评论区。
 4. 用户问「现在什么火 / X 趋势 / 热点」→ `trends`；中文平台热榜 → `hot`；「盯这个词热不热 / 在升温吗」→ `watch`（连续跑才有涨速，状态在 ~/.xkit_state.json）。
+5. 问账号资料/粉丝/关注 → `user`/`followers`/`following`（上游无数据时如实报，不编）；一批链接要读 → `batch`。
 
 ## 通道事实（2026-12-11 实测）
 
