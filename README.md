@@ -69,6 +69,7 @@ python3 ~/workspace/custom-skills/muse-xkit/scripts/xkit.py status
 - **Nitter 池自刷新（v2.2）**：实例候选 = 内置表 ∪ status.d420.de 健康数据（预筛）∪ nitter wiki Public 表，两段式真探入池（GET / 过 bot 标记 + 真搜出结果才算可用），30 分钟至多刷一轮、连败两轮冷却 24h、拉取失败回退内置表。社区实例月月翻牌时池子自愈，不用改代码；`status` 的 nitter-pool 行报候选/可用数。`XKIT_NITTER_REFRESH=0` 关刷新，`XKIT_NITTER_HOSTS` 钉死名单。
 - **Tavily 免 Key 腿（v2.3，默认开）**：Tavily 搜索 API 带请求头 `X-Tavily-Access-Mode: keyless` 即可免注册免 Key 直调（共享体验通道、动态频控），`include_domains=["x.com"]` 出 status+article 页。经 Tor 随机电路出站，UA 用客户端标识（浏览器 UA 经 Tor 会被 WAF 判 403）；403/429/200 空 body 换电路重试 ≤3 次。泛词单查（如 bitcoin）只回账号主页链接时自动以「<词> latest」整形重试一次召回 status 页（2026-12-12 实测：bitcoin 20 条全主页 → bitcoin latest 20 条全 status）。索引腿里中文召回最强，补 Exa 的中文短板。2026-12-11 实测独有增量（对 v2.2 合并基线去重）：免费额度 +18 status+2 article、GTA VI +5、リメイク +10。`XKIT_TAVILY=0` 关闭，`XKIT_TAVILY_API_KEY` 可选切 keyed 调用（keyless 429 限流时 status 会明示）。
 - **You.com 免 Key 腿（v2.3，默认开）**：You.com 托管 MCP 的免 Key 端点 `https://api.you.com/mcp/free`，`you-search` 带内联 `site:x.com` 过滤出 status+article 页。经 Tor 随机电路出站；免费档按出口 IP 限流，换电路重试 ≤3 次、channel 行标注 `you(429)`。索引腿里新鲜度最好。2026-12-11 实测独有增量：免费额度 +25、GTA VI +10、リメイク +18。`XKIT_YOU=0` 关闭。
+- **v2.8（2026-12-13）**：速度与口径——status 探针并行+单探针 20s 封顶（串行实测 97s→约 22s，超封顶报 DOWN 不等，`XKIT_STATUS_PROBE_CAP` 可调）；search 早返回（结果凑够显示上限/慢腿超时即返回不等最慢腿，配对实测三题耗时约 89s→21s、条数不降）；直连失败自动探测本机 Tor（127.0.0.1:9050）重试并在 stderr 标注通道（`XKIT_TOR_AUTOPROBE=0` 关闭）；scrape 输出加口径标注行（请求/实际条数、关联账号帖数）；hot 表头改 showing X of Y。离线测试 47/47。
 - **v2.7（2026-12-12）**：补齐形态与命令面——新增 MCP server（`mcp/server.py`，stdlib 手写 JSON-RPC stdio、零依赖，12 个工具覆盖全部命令，子进程包装 CLI 安全口径不变）；新增 `user`（账号资料）/`followers`/`following`（分页列表，上游无数据明确报错）/`batch`（批量读帖、限速、失败隔离）四命令；status 增加 fxembed-profile 探针。离线测试 24/24。
 - **v2.6（2026-12-12）**：合并两个社区 PR，感谢 @fred0m 与 @iglm——安全加固（#1 @fred0m）：第三方主机名单 SSRF 守卫（内网/回环目标不发请求）、curl 重定向协议白名单与 glob 关闭、Startpage 跳转围栏与有效 URL 主机校验、状态文件原子写（mkstemp+fsync+0600、防符号链接）、Unicode 行分隔符清洗、子进程隔离模式，自带离线回归测试；read 输出改进（#2 @iglm）：帖内外部链接单独列 `[link]` 行（去重、排除 X/媒体域名）、comments 线程已显示的根帖不再重复打印。
 - **v2.5（2026-12-12）**：据真实用户实测反馈修复三处——trends 任一腿有数据就出数据、全空逐腿报状态（FxEmbed /2/trends 现回空列表，自动落 trends24/getdaytrends）；scrape 大账号响应截断时 salvage 已收到的完整条目并缩小页补拉恢复翻页（elonmusk/NASA/jack 实测全通）；Tavily 泛词只回主页链接时自动整形重试召回 status 页。
@@ -77,7 +78,7 @@ python3 ~/workspace/custom-skills/muse-xkit/scripts/xkit.py status
 - **RSSHub 回退**：自托管 RSSHub，设 `XKIT_RSSHUB_URL=http://127.0.0.1:1200`，scrape 主通道失败时自动落它。
 - **Grok x_search**：装 Grok CLI 并登录即可自动探测启用，耗你自己的 Grok 订阅池；免费通道全灭时才轮到它。
 - **Weir x-search**：自备 Weir CLI 与积分，设 `XKIT_WEIR_CMD=<路径>`，同样垫后兜底。
-- **Tor 重试**：本机有 Tor 时设 `XKIT_TOR_PROXY=127.0.0.1:9050`，直连失败自动换路重试一次。
+- **Tor 重试**：直连失败时自动探测本机 Tor（127.0.0.1:9050）换路重试一次并标注通道；也可设 `XKIT_TOR_PROXY` 指定其他 SOCKS5 代理，`XKIT_TOR_AUTOPROBE=0` 关闭自动探测。
 
 ## MCP 安装（Claude Code / Codex / Cursor）
 

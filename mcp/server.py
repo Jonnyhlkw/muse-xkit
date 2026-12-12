@@ -18,7 +18,7 @@ import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 XKIT = os.path.join(ROOT, "scripts", "xkit.py")
-VERSION = "2.7.0"
+VERSION = "2.8.0"
 MAX_OUTPUT = 100_000  # chars returned to the client per tool call
 
 # name -> (description, inputSchema properties, required, argv builder, timeout)
