@@ -48,6 +48,19 @@ class ExternalLinksPrivacyTests(unittest.TestCase):
         self.assertEqual(xkit.external_links(text),
                          ["https://example.com/path?page=2"])
 
+    def test_compound_sensitive_params_stripped(self):
+        text = ("https://example.com/path?auth_token=a&client_secret=b"
+                "&api-key=c&session_id=d&ok=1")
+        self.assertEqual(xkit.external_links(text),
+                         ["https://example.com/path?ok=1"])
+
+    def test_similar_harmless_params_kept(self):
+        text = "https://example.com/?monkey=banana&author=bob&tokenizer=x"
+        self.assertEqual(xkit.external_links(text), [text])
+
+    def test_zero_cap_returns_no_links(self):
+        self.assertEqual(xkit.external_links(TEXT, cap=0), [])
+
     def test_normal_link_unchanged(self):
         text = "ver https://example.com:8443/a/b?x=1&y=2 fin"
         self.assertEqual(xkit.external_links(text),

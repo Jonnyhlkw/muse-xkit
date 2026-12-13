@@ -448,6 +448,17 @@ _X_HOSTS = {"x.com", "www.x.com", "twitter.com", "www.twitter.com",
             "pbs.twimg.com", "video.twimg.com", "abs.twimg.com"}
 _SENSITIVE_PARAMS = {"token", "access_token", "api_key", "apikey", "key",
                      "password", "secret", "auth", "session", "cookie"}
+_SENSITIVE_SEGMENTS = {"token", "secret", "password", "passwd", "pwd", "key",
+                       "auth", "session", "cookie", "credential", "credentials",
+                       "signature", "sig"}
+
+
+def _sensitive_param(key):
+    k = str(key).lower()
+    if k in _SENSITIVE_PARAMS:
+        return True
+    return any(seg in _SENSITIVE_SEGMENTS
+               for seg in re.split(r"[^a-z0-9]+", k) if seg)
 
 
 def _clean_external_link(link):
@@ -473,7 +484,7 @@ def _clean_external_link(link):
         netloc = f"{netloc}:{port}"
     params = [(k, v) for k, v in urllib.parse.parse_qsl(
         u.query, keep_blank_values=True)
-        if k.lower() not in _SENSITIVE_PARAMS]
+        if not _sensitive_param(k)]
     return urllib.parse.urlunparse(
         (u.scheme, netloc, u.path, "", urllib.parse.urlencode(params), ""))
 
@@ -487,6 +498,8 @@ def external_links(text, cap=10):
     Internal hosts are dropped and credentials/sensitive parameters are
     stripped (see _clean_external_link).
     """
+    if cap <= 0:
+        return []
     links, seen = [], set()
     for raw in _LINK_RE.findall(str(text or "")):
         link = _clean_external_link(_clean(raw.rstrip(".,;:!?")))
