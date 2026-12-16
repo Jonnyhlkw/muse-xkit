@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Offline tests for the stdio MCP server (mcp/server.py).
 
-Spawns the real server and speaks JSON-RPC; the only tool call made is
-one that fails argument parsing inside the CLI, so no network is used.
+Uses real stdio for protocol and argument checks, and mocks CLI subprocesses
+for successful tool calls. No network is used.
 Run:  python3 -m unittest discover -s tests -v
 """
 from __future__ import annotations
@@ -14,6 +14,7 @@ import os
 import subprocess
 import sys
 import unittest
+from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SERVER = os.path.join(ROOT, "mcp", "server.py")
@@ -142,6 +143,66 @@ class McpProtocolTests(unittest.TestCase):
                     b"Content-Length: -5\r\n\r\n",
                     f"Content-Length: {srv.MAX_MESSAGE + 1}\r\n\r\n".encode()):
             self.assertEqual(srv.read_message(io.BytesIO(hdr)), b"")
+
+
+class McpJsonTests(unittest.TestCase):
+    def call(self, name, **args):
+        return srv.handle({"id": 1, "method": "tools/call",
+                           "params": {"name": name, "arguments": args}})["result"]
+
+    def test_json_is_opt_in_for_scrape_and_search_only(self):
+        schemas = {t["name"]: t["inputSchema"] for t in srv.tool_list()}
+        self.assertEqual({n for n, s in schemas.items() if "json" in s["properties"]},
+                         {"xkit_scrape", "xkit_search"})
+        for name, field in (("xkit_scrape", "handle"), ("xkit_search", "query")):
+            option = schemas[name]["properties"]["json"]
+            self.assertEqual(option["type"], "boolean")
+            self.assertIs(option["default"], False)
+            self.assertNotIn("json", schemas[name]["required"])
+            for args in ({}, {"json": False}):
+                p = subprocess.CompletedProcess([], 0, "plain text\n", "")
+                with mock.patch.object(subprocess, "run", return_value=p) as run:
+                    result = self.call(name, **{field: "--json"}, **args)
+                cmd = run.call_args.args[0]
+                self.assertEqual(cmd[-2:], ["--", "--json"])
+                self.assertNotIn("--json", cmd[:-2])
+                self.assertEqual(result, {"content": [{"type": "text", "text": "plain text"}],
+                                          "isError": False})
+
+    def test_cli_json_passes_through_without_stderr(self):
+        for name, args, argv in (
+            ("xkit_scrape", {"handle": "@alice", "include_replies": True},
+             ["scrape", "--count", "200", "--include-replies", "--json", "--", "@alice"]),
+            ("xkit_search", {"query": "-foo 你好"},
+             ["search", "--count", "50", "--json", "--", "-foo 你好"]),
+        ):
+            data = {"notice": "untrusted", "posts": [{"text": "你好\n🌍"}]}
+            p = subprocess.CompletedProcess([], 0, json.dumps(data), "[xkit] channel=test")
+            with mock.patch.object(subprocess, "run", return_value=p) as run:
+                result = self.call(name, **args, count=999, json=True)
+            self.assertEqual(run.call_args.args[0], [sys.executable, "-I", srv.XKIT] + argv)
+            self.assertFalse(result["isError"])
+            self.assertEqual(result["structuredContent"], data)
+            self.assertEqual(json.loads(result["content"][0]["text"]), data)
+
+    def test_invalid_json_option_rejected_before_launch(self):
+        with mock.patch.object(subprocess, "run") as run:
+            for value in ("false", 1, None):
+                self.assertTrue(self.call("xkit_search", query="ai", json=value)["isError"])
+            self.assertTrue(self.call("xkit_read", url="123", json=True)["isError"])
+            run.assert_not_called()
+
+    def test_no_partial_or_malformed_json_success(self):
+        large = json.dumps({"text": "a" * srv.MAX_OUTPUT})
+        for rc, stdout, msg in ((0, large, "smaller count"), (0, "[]", "valid JSON"),
+                                (0, "oops", "valid JSON"),
+                                (0, '{"n":NaN}', "valid JSON"), (3, "{}", "failed")):
+            p = subprocess.CompletedProcess([], rc, stdout, "failed")
+            with mock.patch.object(subprocess, "run", return_value=p):
+                result = self.call("xkit_scrape", handle="alice", json=True)
+            self.assertTrue(result["isError"])
+            self.assertNotIn("structuredContent", result)
+            self.assertIn(msg, result["content"][0]["text"])
 
 
 if __name__ == "__main__":
