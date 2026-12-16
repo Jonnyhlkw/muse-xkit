@@ -79,6 +79,7 @@ python3 ~/workspace/custom-skills/muse-xkit/scripts/xkit.py status
 - **Tavily 免 Key 腿（v2.3，默认开）**：Tavily 搜索 API 带请求头 `X-Tavily-Access-Mode: keyless` 即可免注册免 Key 直调（共享体验通道、动态频控），`include_domains=["x.com"]` 出 status+article 页。经 Tor 随机电路出站，UA 用客户端标识（浏览器 UA 经 Tor 会被 WAF 判 403）；403/429/200 空 body 换电路重试 ≤3 次。泛词单查（如 bitcoin）只回账号主页链接时自动以「<词> latest」整形重试一次召回 status 页（2026-12-12 实测：bitcoin 20 条全主页 → bitcoin latest 20 条全 status）。索引腿里中文召回最强，补 Exa 的中文短板。2026-12-11 实测独有增量（对 v2.2 合并基线去重）：免费额度 +18 status+2 article、GTA VI +5、リメイク +10。`XKIT_TAVILY=0` 关闭，`XKIT_TAVILY_API_KEY` 可选切 keyed 调用（keyless 429 限流时 status 会明示）。
 - **You.com 免 Key 腿（v2.3，默认开）**：You.com 托管 MCP 的免 Key 端点 `https://api.you.com/mcp/free`，`you-search` 带内联 `site:x.com` 过滤出 status+article 页。经 Tor 随机电路出站；免费档按出口 IP 限流，换电路重试 ≤3 次、channel 行标注 `you(429)`。索引腿里新鲜度最好。2026-12-11 实测独有增量：免费额度 +25、GTA VI +10、リメイク +18。`XKIT_YOU=0` 关闭。
 - **未发布（2026-12-14）**：可选 Keenable 搜索腿（默认关，`XKIT_KEENABLE=1` 或设 `XKIT_KEENABLE_API_KEY` 才启用）：POST `api.keenable.ai/v1/search/public`（免 Key，需 `X-Keenable-Title` 头）或 `/v1/search`（`X-API-Key`），查询带内联 `site:x.com`，出 status+article 页；合并优先级在 [you] 之后、[exa] 之前，`status` 未开启时显示 SKIP。不开启时不发任何请求、搜索时序不变。隐私：Keenable 默认数据政策会记录查询、结果、IP 和 UA（https://docs.keenable.ai/data-privacy）。
+- **未发布（2026-12-16）**：可选 AI/ML API Toolbox 搜索腿（默认关，**按次付费**，设 `XKIT_AIMLAPI_API_KEY`，或 `XKIT_AIMLAPI=1` 复用已设的 `AIMLAPI_API_KEY` 才启用）：POST `https://tools.aimlapi.com/v1/tools/run` 调 `context-dev/web-search`，查询带内联 `site:x.com` + `includeDomains=["x.com"]`，出 status+article 页（实测 2026-12-16：10 条 x.com 结果、约 3 秒、0.0026 美元/10 条，单次封顶 `max_cost_usd=0.02`）。Key 只发往 `tools.aimlapi.com` 这一精确主机，直连 HTTPS（不走 Tor、不跟随重定向），经 stdin 传给 curl、不出现在进程参数里。合并优先级在 [keenable] 之后、[exa] 之前，`status` 未开启时显示 SKIP。不开启时不发任何请求、搜索时序不变。
 - **未发布（2026-12-14）**：search 无 Tor 降级——DDG/Startpage/Tavily/You 四腿先探 Tor，探不到改直连（单次尝试、stderr 明示缺件、channel 行标 `(direct)`，`XKIT_SEARCH_DIRECT=0` 禁直连）；SearXNG 未配置时明示缺席。干净环境模拟（无 Tor 无 SearXNG）配对实测「Muse 技能」2→47 条；有 Tor 环境配对 48→66 条不退化。离线测试 110/110。
 - **v2.9.1（2026-12-14）**：安全修复版——合并社区 PR #5/#6/#7（感谢 @shiwng 与 @CMLKevin）：外部链接剥离复合敏感参数（auth_token/client_secret/api-key 等）、MCP 参数注入拦截与 stdio 分帧加固、SSRF 主机守卫补非规范 IPv4 字面量（127.1/0177.0.0.1/CGNAT/IPv6 zone id）、媒体下载防符号链接、curl 调用补 --globoff/--proto-redir/-- 且 Key 不进 argv、XML DOCTYPE 全文检查；另合并 PR #8（感谢 @skyedai910）：`search --json` 结构化输出，与 `scrape --json` 同契约。离线测试 100/100。
 - **v2.9（2026-12-14）**：补三命令+MCP 15 工具——`thread`（作者整串，中段进入沿父链上溯串头）、`media`（帖子/账号图视频列表，`--download` 真下载：白名单域名、50MB/文件封顶、跳过已存在）、`search-users`（Nitter f=users 搜账号）；合并社区 PR #4（感谢 @hzhaoy：scrape 转推标记、JSON 输出清理、诚实计数与报错）；新增 pyproject，`pip install .` 可装 `xkit` 命令（PyPI 发布待账号）。离线测试 71/71。
@@ -178,6 +179,8 @@ python3 scripts/xkit.py read https://x.com/jack/status/20
 | `XKIT_YOU` | You.com 免 Key 腿开关（默认开，`=0` 关闭） |
 | `XKIT_KEENABLE` | Keenable 搜索腿开关（**默认关**，`=1` 开启；免 Key、按出口 IP 限流，路由同 Tavily/You 腿） |
 | `XKIT_KEENABLE_API_KEY` | Keenable API Key（可选；设了即开启该腿并改走带 Key 端点） |
+| `XKIT_AIMLAPI_API_KEY` | AI/ML API Key（可选；设了即开启 AI/ML API Toolbox 搜索腿，**默认关、按次付费**，只直连 `tools.aimlapi.com`） |
+| `XKIT_AIMLAPI` | `=1` 时用已设的 `AIMLAPI_API_KEY` 开启同一腿（默认关） |
 | `XKIT_NITTER_HOSTS` | 自定义 Nitter 实例表（逗号分隔），覆盖内置轮换表并钉死（池子不自动刷新） |
 | `XKIT_NITTER_REFRESH` | Nitter 池自动刷新开关（默认开，`=0` 关闭只用内置表） |
 | `XKIT_WEIR_CMD` | Weir CLI 路径（付费积分通道，自备） |

@@ -22,6 +22,8 @@ Four capabilities, each with a fixed primary channel + fallback chain:
             Nitter-mirror status pages (free, anonymous rate limit)
             || optional Keenable search API (opt-in, off unless
             XKIT_KEENABLE=1 or XKIT_KEENABLE_API_KEY is set)
+            || optional AI/ML API Toolbox web search (opt-in, paid
+            per run, off unless XKIT_AIMLAPI_API_KEY is set)
             -> FxEmbed /2/search
             -> optional Grok CLI x_search -> optional Weir x-search
             -> [fallback: web search with site:x.com]
@@ -120,6 +122,11 @@ Environment variables (all optional):
                       (off by default; keyless, rate-limited per IP)
   XKIT_KEENABLE_API_KEY Keenable API key (optional; also enables the
                       leg and switches it to the keyed endpoint)
+  XKIT_AIMLAPI_API_KEY AI/ML API key: enables the optional AI/ML API
+                      Toolbox search leg (off by default; paid per
+                      run, direct HTTPS to tools.aimlapi.com only)
+  XKIT_AIMLAPI        1 enables the same leg with the key already
+                      set in AIMLAPI_API_KEY
   XKIT_TRENDS24_DISABLE 1 makes the trends24 source raise (test hook
                       for exercising the getdaytrends fallback)
 """
@@ -3496,6 +3503,126 @@ def search_keenable(query, count):
     return [], "fail"
 
 
+# ---------------- AI/ML API Toolbox leg (optional, opt-in, paid) ----------------
+# AI/ML API's Toolbox (https://tools.aimlapi.com) runs hosted tools with
+# an AI/ML API key (Authorization: Bearer). Its context-dev/web-search
+# tool accepts site: operators plus an includeDomains allowlist and
+# returns ranked web results with title + description (measured
+# 2026-12-16, direct: "site:x.com claude code" -> 10 x.com URLs, 9
+# status pages; ~3s; billed 0.0026 USD per 10 results). Paid per run,
+# so it is off unless XKIT_AIMLAPI_API_KEY is set, or XKIT_AIMLAPI=1 with
+# an AI/ML API key already in AIMLAPI_API_KEY; default runs never
+# contact it. The key goes only to the exact host tools.aimlapi.com,
+# over a direct HTTPS connection (no Tor, no proxy, redirects not
+# followed), passed to curl over stdin so it never shows in argv.
+# Results are flagged untrusted by the API and go through the same
+# x.com URL filter and text cleaning as the other index legs.
+
+_AIMLAPI_TOOLS_HOST = "tools.aimlapi.com"
+_AIMLAPI_TOOLS_RUN_URL = f"https://{_AIMLAPI_TOOLS_HOST}/v1/tools/run"
+_AIMLAPI_SEARCH_TOOL = "context-dev/web-search"
+_AIMLAPI_MAX_COST_USD = 0.02  # per run; 20 results cost ~0.0052 USD
+
+
+def _aimlapi_key():
+    """The AI/ML API key for the Toolbox leg, or "" when the leg is off."""
+    key = os.environ.get("XKIT_AIMLAPI_API_KEY", "")
+    if key:
+        return key
+    if os.environ.get("XKIT_AIMLAPI", "0") == "1":
+        return os.environ.get("AIMLAPI_API_KEY", "")
+    return ""
+
+
+def _aimlapi_enabled():
+    return bool(_aimlapi_key())
+
+
+def _aimlapi_post(url, payload, key, timeout=40):
+    """One direct HTTPS POST to the AI/ML API Toolbox. Returns (code, body).
+
+    Refuses any URL whose host is not exactly tools.aimlapi.com, so the
+    key cannot be sent elsewhere. No -L: a redirect is returned as its
+    3xx code and never followed with the Authorization header.
+    """
+    parsed = urllib.parse.urlparse(url)
+    if (parsed.scheme != "https" or parsed.hostname != _AIMLAPI_TOOLS_HOST
+            or parsed.port not in (None, 443) or parsed.username
+            or parsed.password):
+        return 0, ""
+    try:
+        hdr_cfg = _curl_header_config(["Content-Type: application/json",
+                                       f"Authorization: Bearer {key}"])
+    except ValueError:
+        return 0, ""
+    cmd = ["curl", "-s", "-m", str(timeout), "--proto", "=https",
+           "--globoff", "--noproxy", "*", "--max-filesize", str(MAX_BODY),
+           "-X", "POST", "-A", "xkit/2.9", "-K", "-",
+           "-d", json.dumps(payload), "-w", "\n%{http_code}", "--", url]
+    try:
+        p = subprocess.run(cmd, input=hdr_cfg, capture_output=True,
+                           timeout=timeout + 10)
+    except Exception:
+        return 0, ""
+    body, _, code_s = p.stdout.rpartition(b"\n")
+    code = int(code_s) if code_s.strip().isdigit() else 0
+    return code, body.decode("utf-8", "replace")
+
+
+def search_aimlapi(query, count):
+    """Optional AI/ML API Toolbox web-search leg. Returns (posts, status).
+
+    status: ok / empty / nostatus / 401 / 402 / 429 / fail / off.
+    Never raises.
+    """
+    key = _aimlapi_key()
+    if not key:
+        return [], "off"
+    payload = {"tool": _AIMLAPI_SEARCH_TOOL,
+               "input": {"query": "site:x.com " + query,
+                         "numResults": min(max(count * 2, 10), 20),
+                         "includeDomains": ["x.com"]},
+               "max_cost_usd": _AIMLAPI_MAX_COST_USD}
+    code, body = _aimlapi_post(_AIMLAPI_TOOLS_RUN_URL, payload, key)
+    if code in (401, 402, 429):
+        print(f"[xkit] aimlapi: http={code}, leg skipped", file=sys.stderr)
+        return [], str(code)
+    if code != 200:
+        print(f"[xkit] aimlapi: http={code}, leg skipped", file=sys.stderr)
+        return [], "fail"
+    try:
+        d = json.loads(body)
+        results = (d.get("output") or {}).get("results") or []
+    except Exception:
+        print("[xkit] aimlapi: unparseable result, leg skipped", file=sys.stderr)
+        return [], "fail"
+    if d.get("is_error") or not isinstance(results, list):
+        print("[xkit] aimlapi: tool run reported an error, leg skipped",
+              file=sys.stderr)
+        return [], "fail"
+
+    def _s(v):
+        return v if isinstance(v, str) else ""
+
+    posts = []
+    for r in results:
+        if not isinstance(r, dict):
+            continue
+        p = _index_url_post(_s(r.get("url")), _s(r.get("title")),
+                            _s(r.get("description")), "", "aimlapi")
+        if p:
+            posts.append(p)
+        if len(posts) >= count:
+            break
+    if posts:
+        return posts, "ok"
+    if results:
+        print(f"[xkit] aimlapi: {len(results)} results but 0 status/article "
+              "URLs, leg skipped", file=sys.stderr)
+        return [], "nostatus"
+    return [], "empty"
+
+
 
 # ---------------- stats enrichment + zh heat ordering (2026-12-11) ----------------
 # Index legs (SearXNG/DDG/Tavily/You/Exa) return posts without
@@ -3737,7 +3864,8 @@ def cmd_search(args):
     # freshness/stats; the index legs (SearXNG, DDG, Startpage,
     # Tavily, You, Exa) add coverage the guest index misses. Results
     # merge by priority bucket [nitter-full] > [searxng] > [ddg] >
-    # [startpage] > [tavily] > [you] > [keenable, opt-in] > [exa]
+    # [startpage] > [tavily] > [you] > [keenable, opt-in]
+    # > [aimlapi, opt-in] > [exa]
     # > [nitter-partial]
     # (Startpage right after DDG: measured 23/24 unique ids on page 1
     # and 8 more on page 2, an index no other leg reaches; Tavily/You
@@ -3806,12 +3934,23 @@ def cmd_search(args):
         kn["posts"], kn["status"] = search_keenable(args.query, args.count)
         kn_done.set()
 
-    # The optional Keenable leg only joins the wait set when enabled, so
-    # default runs keep exactly the same timing as before.
+    am = {}
+    am_done = threading.Event()
+    am_on = _aimlapi_enabled()
+
+    def _am_leg():
+        am["posts"], am["status"] = search_aimlapi(args.query, args.count)
+        am_done.set()
+
+    # The optional Keenable / AI/ML API legs only join the wait set when
+    # enabled, so default runs keep exactly the same timing as before.
     index_events = [sx_done, ex_done, dd_done, sp_done, tv_done, yu_done]
     if kn_on:
         index_events.append(kn_done)
         threading.Thread(target=_kn_leg, daemon=True).start()
+    if am_on:
+        index_events.append(am_done)
+        threading.Thread(target=_am_leg, daemon=True).start()
 
     threading.Thread(target=_sx_leg, daemon=True).start()
     threading.Thread(target=_nt_leg, daemon=True).start()
@@ -3838,7 +3977,7 @@ def cmd_search(args):
         index_done = sum(e.is_set() for e in index_events)
         if index_done >= 3:
             ids = set()
-            for leg in (nt, sx, dd, sp, tv, yu, kn, ex):
+            for leg in (nt, sx, dd, sp, tv, yu, kn, am, ex):
                 for p in leg.get("posts") or []:
                     if p.get("id"):
                         ids.add(p["id"])
@@ -3893,6 +4032,13 @@ def cmd_search(args):
         leg_notes.append(f"{_leg_label('keenable', _ddg_tor_addr())}({kn['status']})")
     elif kn_on and not kn_done.is_set():
         leg_notes.append(f"{_leg_label('keenable', _ddg_tor_addr())}(timeout)")
+    if am.get("posts"):
+        buckets.append(am["posts"])
+        leg_notes.append(f"aimlapi={len(am['posts'])}")
+    elif am.get("status") in ("401", "402", "429", "nostatus", "fail", "empty"):
+        leg_notes.append(f"aimlapi({am['status']})")
+    elif am_on and not am_done.is_set():
+        leg_notes.append("aimlapi(timeout)")
     if ex.get("posts"):
         buckets.append(ex["posts"])
         leg_notes.append(f"exa={len(ex['posts'])}")
@@ -4537,6 +4683,14 @@ def cmd_status(args):
         probe("keenable-search", keenable_probe)
     else:
         jobs.append((None, "SKIP keenable-search          XKIT_KEENABLE not set (optional channel)"))
+    if _aimlapi_enabled():
+        def aimlapi_probe():
+            posts, st = search_aimlapi("AI agents", 3)
+            return bool(posts), (f"{len(posts)} x.com results (paid per run)" if posts
+                                 else f"leg status={st}")
+        probe("aimlapi-search", aimlapi_probe)
+    else:
+        jobs.append((None, "SKIP aimlapi-search           XKIT_AIMLAPI_API_KEY not set (optional paid channel)"))
     def pool_probe():
         meta = _nitter_refresh_pool()
         cands = meta.get("candidates") or []
