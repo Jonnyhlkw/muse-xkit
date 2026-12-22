@@ -24,6 +24,8 @@ Four capabilities, each with a fixed primary channel + fallback chain:
             XKIT_KEENABLE=1 or XKIT_KEENABLE_API_KEY is set)
             || optional AI/ML API Toolbox web search (opt-in, paid
             per run, off unless XKIT_AIMLAPI_API_KEY is set)
+            || optional TinySearch API by TinyFish (opt-in, off
+            unless XKIT_TINYFISH_API_KEY is set)
             -> FxEmbed /2/search
             -> optional Grok CLI x_search -> optional Weir x-search
             -> [fallback: web search with site:x.com]
@@ -127,6 +129,11 @@ Environment variables (all optional):
                       run, direct HTTPS to tools.aimlapi.com only)
   XKIT_AIMLAPI        1 enables the same leg with the key already
                       set in AIMLAPI_API_KEY
+  XKIT_TINYFISH_API_KEY TinyFish API key: enables the optional
+                      TinySearch leg (off by default; direct HTTPS to
+                      api.search.tinyfish.ai only)
+  XKIT_TINYFISH       1 enables the same leg with the key already
+                      set in TINYFISH_API_KEY
   XKIT_TRENDS24_DISABLE 1 makes the trends24 source raise (test hook
                       for exercising the getdaytrends fallback)
 """
@@ -3633,6 +3640,132 @@ def search_aimlapi(query, count):
 
 
 
+# ---------------- TinySearch leg (optional, opt-in) ----------------
+# TinySearch (https://docs.tinyfish.ai/tinysearch/api/search) is
+# TinyFish's web search API: GET https://api.search.tinyfish.ai with
+# the key in X-API-Key; include_domains=x.com scopes results to X.
+# It has no result-count parameter, so one page is requested and the
+# x.com status/article URLs on it are kept. Off unless
+# XKIT_TINYFISH_API_KEY is set, or XKIT_TINYFISH=1 with a key already
+# in TINYFISH_API_KEY; default runs never contact it. Same transport
+# rules as the AI/ML API leg: exact host only, direct HTTPS, no proxy,
+# redirects not followed, key passed to curl over stdin. Non-English
+# queries send detect_lang()'s language (TinySearch defaults to US/en);
+# X-TF-Client-Name identifies this integration to TinyFish.
+# TinyFish may log queries and use them to improve its service.
+
+_TINYFISH_SEARCH_HOST = "api.search.tinyfish.ai"
+_TINYFISH_SEARCH_URL = f"https://{_TINYFISH_SEARCH_HOST}/"
+_TINYFISH_MAX_QUERY = 2000  # documented TinySearch query limit
+_TINYFISH_HTTP_HINTS = {401: "invalid or expired key", 402: "no credits",
+                        403: "refused: no credits or subscription", 429: "rate limited"}
+
+
+def _tinyfish_key():
+    """The TinyFish API key for the TinySearch leg, or "" when the leg is off."""
+    key = os.environ.get("XKIT_TINYFISH_API_KEY", "").strip()
+    if not key and os.environ.get("XKIT_TINYFISH", "0") == "1":
+        key = os.environ.get("TINYFISH_API_KEY", "").strip()
+    return key
+
+
+def _tinyfish_enabled():
+    return bool(_tinyfish_key())
+
+
+def _tinyfish_get(url, key, timeout=30):
+    """One direct HTTPS GET to TinySearch. Returns (code, body).
+
+    Refuses any URL whose host is not exactly api.search.tinyfish.ai, so
+    the key cannot be sent elsewhere. No -L: a redirect is returned as
+    its 3xx code and never followed with the key.
+    """
+    parsed = urllib.parse.urlparse(url)
+    if (parsed.scheme != "https" or parsed.hostname != _TINYFISH_SEARCH_HOST
+            or parsed.port not in (None, 443) or parsed.username
+            or parsed.password):
+        return 0, ""
+    try:
+        hdr_cfg = _curl_header_config(["Accept: application/json",
+                                       "X-TF-Client-Name: muse-xkit",
+                                       f"X-API-Key: {key}"])
+    except ValueError:
+        return 0, ""
+    cmd = ["curl", "-s", "-m", str(timeout), "--proto", "=https",
+           "--globoff", "--noproxy", "*", "--max-filesize", str(MAX_BODY),
+           "-A", "xkit/2.9", "-K", "-", "-w", "\n%{http_code}", "--", url]
+    try:
+        p = subprocess.run(cmd, input=hdr_cfg, capture_output=True,
+                           timeout=timeout + 10)
+        body, _, code_s = p.stdout.rpartition(b"\n")
+        code = int(code_s) if code_s.strip().isdigit() else 0
+        return code, body.decode("utf-8", "replace")
+    except Exception:
+        return 0, ""
+
+
+def search_tinyfish(query, count):
+    """Optional TinySearch leg. Returns (posts, status).
+
+    status: ok / empty / nostatus / 401 / 402 / 403 / 429 / skipped /
+    fail / off.
+    Never raises.
+    """
+    key = _tinyfish_key()
+    if not key:
+        return [], "off"
+    if len(query) > _TINYFISH_MAX_QUERY:
+        print("[xkit] tinyfish: query over 2000 characters, leg skipped",
+              file=sys.stderr)
+        return [], "skipped"
+    params = {"query": query, "include_domains": "x.com"}
+    lang = detect_lang(query)
+    if lang != "en":
+        params["language"] = lang
+    url = _TINYFISH_SEARCH_URL + "?" + urllib.parse.urlencode(params)
+    code, body = _tinyfish_get(url, key)
+    if code in _TINYFISH_HTTP_HINTS:
+        print(f"[xkit] tinyfish: http={code} ({_TINYFISH_HTTP_HINTS[code]}), "
+              "leg skipped", file=sys.stderr)
+        return [], str(code)
+    if code != 200:
+        print(f"[xkit] tinyfish: http={code}, leg skipped", file=sys.stderr)
+        return [], "fail"
+    try:
+        results = json.loads(body).get("results") or []
+    except Exception:
+        print("[xkit] tinyfish: unparseable result, leg skipped", file=sys.stderr)
+        return [], "fail"
+    if not isinstance(results, list):
+        print("[xkit] tinyfish: unexpected result shape, leg skipped",
+              file=sys.stderr)
+        return [], "fail"
+
+    def _s(v):
+        return v if isinstance(v, str) else ""
+
+    posts = []
+    for r in results:
+        if not isinstance(r, dict):
+            continue
+        date = _s(r.get("date"))
+        if not re.match(r"\d{4}-\d{2}-\d{2}", date):
+            date = ""  # only ISO dates; other formats would be cut to garbage
+        p = _index_url_post(_s(r.get("url")), _s(r.get("title")),
+                            _s(r.get("snippet")), date, "tinyfish")
+        if p:
+            posts.append(p)
+        if len(posts) >= count:
+            break
+    if posts:
+        return posts, "ok"
+    if results:
+        print(f"[xkit] tinyfish: {len(results)} results but 0 status/article "
+              "URLs, leg skipped", file=sys.stderr)
+        return [], "nostatus"
+    return [], "empty"
+
+
 # ---------------- stats enrichment + zh heat ordering (2026-12-11) ----------------
 # Index legs (SearXNG/DDG/Tavily/You/Exa) return posts without
 # engagement stats, so merged Chinese results could not be judged or
@@ -3882,7 +4015,7 @@ def cmd_search(args):
     # Tavily, You, Exa) add coverage the guest index misses. Results
     # merge by priority bucket [nitter-full] > [searxng] > [ddg] >
     # [startpage] > [tavily] > [you] > [keenable, opt-in]
-    # > [aimlapi, opt-in] > [exa]
+    # > [aimlapi, opt-in] > [tinyfish, opt-in] > [exa]
     # > [nitter-partial]
     # (Startpage right after DDG: measured 23/24 unique ids on page 1
     # and 8 more on page 2, an index no other leg reaches; Tavily/You
@@ -3959,6 +4092,18 @@ def cmd_search(args):
         am["posts"], am["status"] = search_aimlapi(args.query, args.count)
         am_done.set()
 
+    tf = {}
+    tf_done = threading.Event()
+    tf_on = _tinyfish_enabled()
+
+    def _tf_leg():
+        try:
+            tf["posts"], tf["status"] = search_tinyfish(args.query, args.count)
+        except Exception:
+            tf["posts"], tf["status"] = [], "fail"
+        finally:
+            tf_done.set()
+
     fx = {}
     fx_done = threading.Event()
 
@@ -3976,7 +4121,7 @@ def cmd_search(args):
             fx["posts"], fx["status"] = [], "fail"
         fx_done.set()
 
-    # The optional Keenable / AI/ML API legs only join the wait set when
+    # The optional Keenable / AI/ML API / TinySearch legs only join the wait set when
     # enabled, so default runs keep exactly the same timing as before.
     index_events = [sx_done, ex_done, dd_done, sp_done, tv_done, yu_done]
     if kn_on:
@@ -3985,6 +4130,9 @@ def cmd_search(args):
     if am_on:
         index_events.append(am_done)
         threading.Thread(target=_am_leg, daemon=True).start()
+    if tf_on:
+        index_events.append(tf_done)
+        threading.Thread(target=_tf_leg, daemon=True).start()
 
     threading.Thread(target=_sx_leg, daemon=True).start()
     threading.Thread(target=_nt_leg, daemon=True).start()
@@ -4012,7 +4160,7 @@ def cmd_search(args):
         index_done = sum(e.is_set() for e in index_events)
         if index_done >= 3:
             ids = set()
-            for leg in (nt, sx, dd, sp, tv, yu, kn, am, ex, fx):
+            for leg in (nt, sx, dd, sp, tv, yu, kn, am, tf, ex, fx):
                 for p in leg.get("posts") or []:
                     if p.get("id"):
                         ids.add(p["id"])
@@ -4074,6 +4222,14 @@ def cmd_search(args):
         leg_notes.append(f"aimlapi({am['status']})")
     elif am_on and not am_done.is_set():
         leg_notes.append("aimlapi(timeout)")
+    if tf.get("posts"):
+        buckets.append(tf["posts"])
+        leg_notes.append(f"tinyfish={len(tf['posts'])}")
+    elif tf.get("status") in ("401", "402", "403", "429", "nostatus", "skipped",
+                              "fail", "empty"):
+        leg_notes.append(f"tinyfish({tf['status']})")
+    elif tf_on and not tf_done.is_set():
+        leg_notes.append("tinyfish(timeout)")
     if ex.get("posts"):
         buckets.append(ex["posts"])
         leg_notes.append(f"exa={len(ex['posts'])}")
@@ -4729,6 +4885,14 @@ def cmd_status(args):
         probe("aimlapi-search", aimlapi_probe)
     else:
         jobs.append((None, "SKIP aimlapi-search           XKIT_AIMLAPI_API_KEY not set (optional paid channel)"))
+    if _tinyfish_enabled():
+        def tinyfish_probe():
+            posts, st = search_tinyfish("AI agents", 3)
+            return bool(posts), (f"{len(posts)} x.com results" if posts
+                                 else f"leg status={st}")
+        probe("tinyfish-search", tinyfish_probe)
+    else:
+        jobs.append((None, "SKIP tinyfish-search          XKIT_TINYFISH_API_KEY not set (optional channel)"))
     def pool_probe():
         meta = _nitter_refresh_pool()
         cands = meta.get("candidates") or []

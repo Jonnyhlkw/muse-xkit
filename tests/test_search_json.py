@@ -27,6 +27,7 @@ class SearchJsonTests(unittest.TestCase):
             search_searxng=mock.Mock(return_value=merged or []),
             search_exa=empty, search_ddg=empty, search_startpage=empty,
             search_tavily=empty, search_you=empty, _keenable_enabled=lambda: False,
+            _tinyfish_enabled=lambda: False,
             _enrich_stats=lambda posts, budget=7.0: 0,
             http_json=lambda url, timeout=None: {"results": fx or []},
             grok_authed=lambda: grok, WEIR_CMD="weir",

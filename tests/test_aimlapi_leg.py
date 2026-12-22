@@ -150,7 +150,8 @@ class AimlapiLegTest(unittest.TestCase):
             search_nitter=([], None), _searxng_base="", search_searxng=[],
             search_exa=([], "off"), search_ddg=([], "off"),
             search_startpage=([], "off"), search_tavily=([], "off"),
-            search_you=([], "off"), search_keenable=([], "off"))
+            search_you=([], "off"), search_keenable=([], "off"),
+            search_tinyfish=([], "off"))
         patches = [mock.patch.object(x, k, return_value=v) for k, v in legs.items()]
         am_post = {"handle": "alice", "id": "111", "date": "", "text": "t",
                    "stats": {}, "url": "https://x.com/alice/status/111", "engine": "aimlapi"}
