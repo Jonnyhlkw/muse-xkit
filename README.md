@@ -78,6 +78,7 @@ python3 ~/workspace/custom-skills/muse-xkit/scripts/xkit.py status
 - **Nitter 池自刷新（v2.2）**：实例候选 = 内置表 ∪ status.d420.de 健康数据（预筛）∪ nitter wiki Public 表，两段式真探入池（GET / 过 bot 标记 + 真搜出结果才算可用），30 分钟至多刷一轮、连败两轮冷却 24h、拉取失败回退内置表。社区实例月月翻牌时池子自愈，不用改代码；`status` 的 nitter-pool 行报候选/可用数。`XKIT_NITTER_REFRESH=0` 关刷新，`XKIT_NITTER_HOSTS` 钉死名单。
 - **Tavily 免 Key 腿（v2.3，默认开）**：Tavily 搜索 API 带请求头 `X-Tavily-Access-Mode: keyless` 即可免注册免 Key 直调（共享体验通道、动态频控），`include_domains=["x.com"]` 出 status+article 页。经 Tor 随机电路出站，UA 用客户端标识（浏览器 UA 经 Tor 会被 WAF 判 403）；403/429/200 空 body 换电路重试 ≤3 次。泛词单查（如 bitcoin）只回账号主页链接时自动以「<词> latest」整形重试一次召回 status 页（2026-12-12 实测：bitcoin 20 条全主页 → bitcoin latest 20 条全 status）。索引腿里中文召回最强，补 Exa 的中文短板。2026-12-11 实测独有增量（对 v2.2 合并基线去重）：免费额度 +18 status+2 article、GTA VI +5、リメイク +10。`XKIT_TAVILY=0` 关闭，`XKIT_TAVILY_API_KEY` 可选切 keyed 调用（keyless 429 限流时 status 会明示）。
 - **You.com 免 Key 腿（v2.3，默认开）**：You.com 托管 MCP 的免 Key 端点 `https://api.you.com/mcp/free`，`you-search` 带内联 `site:x.com` 过滤出 status+article 页。经 Tor 随机电路出站；免费档按出口 IP 限流，换电路重试 ≤3 次、channel 行标注 `you(429)`。索引腿里新鲜度最好。2026-12-11 实测独有增量：免费额度 +25、GTA VI +10、リメイク +18。`XKIT_YOU=0` 关闭。
+- **未发布**：可选 TinySearch 搜索腿（TinyFish 出品，默认关，设 `XKIT_TINYFISH_API_KEY`，或 `XKIT_TINYFISH=1` 复用已设的 `TINYFISH_API_KEY` 才启用）：GET `https://api.search.tinyfish.ai`，带 `include_domains=x.com`，非英文查询按 `detect_lang` 传 `language`（不传时 TinySearch 默认 US/en），出 status+article 页。Key 只发往 `api.search.tinyfish.ai` 这一精确主机，直连 HTTPS（不走 Tor、不跟随重定向），经 stdin 传给 curl、不出现在进程参数里；请求带 `X-TF-Client-Name: muse-xkit` 头标明来源。合并优先级在 [aimlapi] 之后、[exa] 之前，`status` 未开启时显示 SKIP，开启时每次 `status` 做一次真实搜索探针。不开启时不发任何请求、搜索时序不变。隐私：TinyFish 可能记录查询并用于改进服务。
 - **v3.0（2026-12-18）**：全结构化输出——十五条命令统一 `--json` 信封（schema_version=1，失败也出 JSON），MCP 十五个工具全部支持 `json:true` 并回 `structuredContent` + `outputSchema`，Agent 不用再解析文本。离线测试 141/141（v3.0.1 修 search/status 信封 channel 为空、异常也出 JSON）。
 - **v2.10（2026-12-18）**：搜索更快、腿更多——hedged deadline + FxEmbed 腿并行 + media extras 封顶，搜索中位耗时 29.1s→19.1s；合并社区 PR #11（外部链接分号分隔敏感参数剥离）、PR #12（感谢 @hzhaoy：MCP scrape/search 支持 JSON 结果）、PR #13（可选 AI/ML API 搜索腿，默认关、按次付费）；新增可选 Keenable 搜索腿（默认关）；search 无 Tor 时自动降级直连并明示缺件。离线测试 131/131。
 - **v2.10（2026-12-18）**：可选 Keenable 搜索腿（默认关，`XKIT_KEENABLE=1` 或设 `XKIT_KEENABLE_API_KEY` 才启用）：POST `api.keenable.ai/v1/search/public`（免 Key，需 `X-Keenable-Title` 头）或 `/v1/search`（`X-API-Key`），查询带内联 `site:x.com`，出 status+article 页；合并优先级在 [you] 之后、[exa] 之前，`status` 未开启时显示 SKIP。不开启时不发任何请求、搜索时序不变。隐私：Keenable 默认数据政策会记录查询、结果、IP 和 UA（https://docs.keenable.ai/data-privacy）。
@@ -183,6 +184,8 @@ python3 scripts/xkit.py read https://x.com/jack/status/20
 | `XKIT_KEENABLE_API_KEY` | Keenable API Key（可选；设了即开启该腿并改走带 Key 端点） |
 | `XKIT_AIMLAPI_API_KEY` | AI/ML API Key（可选；设了即开启 AI/ML API Toolbox 搜索腿，**默认关、按次付费**，只直连 `tools.aimlapi.com`） |
 | `XKIT_AIMLAPI` | `=1` 时用已设的 `AIMLAPI_API_KEY` 开启同一腿（默认关） |
+| `XKIT_TINYFISH_API_KEY` | TinyFish API Key（可选；设了即开启 TinySearch 搜索腿，**默认关**，`include_domains=x.com`，只直连 `api.search.tinyfish.ai`，Key 经 stdin 传给 curl） |
+| `XKIT_TINYFISH` | `=1` 时用已设的 `TINYFISH_API_KEY` 开启同一腿（默认关） |
 | `XKIT_NITTER_HOSTS` | 自定义 Nitter 实例表（逗号分隔），覆盖内置轮换表并钉死（池子不自动刷新） |
 | `XKIT_NITTER_REFRESH` | Nitter 池自动刷新开关（默认开，`=0` 关闭只用内置表） |
 | `XKIT_WEIR_CMD` | Weir CLI 路径（付费积分通道，自备） |

@@ -279,6 +279,7 @@ class ExtendedHardeningTest(unittest.TestCase):
              mock.patch.object(x, "search_startpage", return_value=([], "off")), \
              mock.patch.object(x, "search_tavily", return_value=([], "off")), \
              mock.patch.object(x, "search_you", return_value=([], "off")), \
+             mock.patch.object(x, "search_tinyfish", return_value=([], "off")), \
              mock.patch.object(x, "http_json", side_effect=OSError("down")), \
              mock.patch.object(x, "grok_authed", return_value=True), \
              mock.patch.object(subprocess, "run", fake_run):
