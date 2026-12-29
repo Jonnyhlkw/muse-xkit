@@ -31,7 +31,8 @@ class ProbeCapTest(unittest.TestCase):
         self.assertLess(elapsed, 2)
         lines = out.strip().splitlines()
         self.assertTrue(lines[0].startswith("OK   fast"))
-        self.assertTrue(lines[1].startswith("DOWN slow"))
+        # 2026-12-30: cap-exceeded is SLOW, not DOWN (not proven dead)
+        self.assertTrue(lines[1].startswith("SLOW slow"))
         self.assertIn("probe cap 0.5s exceeded", lines[1])
         self.assertEqual(lines[2], "SKIP x")
 

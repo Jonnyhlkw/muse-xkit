@@ -87,9 +87,10 @@ Environment variables (all optional):
                       local Tor at 127.0.0.1:9050 is auto-detected
                       for that retry (stderr notes the channel);
                       XKIT_TOR_AUTOPROBE=0 disables detection
-  XKIT_STATUS_PROBE_CAP  per-probe deadline for `status` in seconds
-                      (default 20; a probe still running at the cap
-                      is reported DOWN instead of waited on; 0 = no cap)
+  XKIT_STATUS_PROBE_CAP  deadline for `status` probes in seconds
+                      (default 40; a probe still running at the cap
+                      is reported SLOW, not DOWN; 0 = no cap)
+  XKIT_STATUS_PROBE_CONCURRENCY  max probes at once (default 6)
   XKIT_WEIR_CMD       Path to a Weir CLI compatible with
                       `x-search --query Q --max N` / `whoami`
                       (paid credits; bring your own)
@@ -1825,13 +1826,28 @@ def cmd_search_users(args):
             "fxembed-profile": lambda: _search_users_fxembed(query)}
     merged, channels = {}, []
     deadline = t0 + 25
-    with ThreadPoolExecutor(max_workers=len(legs)) as ex:
+    # P0 fix (2026-12-30 bailian): the old `with ThreadPoolExecutor`
+    # block waited for every leg on exit (shutdown wait=True), so the
+    # early return below was fake -- a hanging Nitter leg held the
+    # command for its full budget. And as_completed(timeout=...) raises
+    # TimeoutError when no leg lands in time, crashing the command.
+    ex = ThreadPoolExecutor(max_workers=len(legs))
+    try:
         fut_leg = {ex.submit(fn): name for name, fn in legs.items()}
         pending = set(fut_leg)
         while pending:
             wait = max(0.1, deadline - time.time())
             done_any = False
-            for fut in as_completed(pending, timeout=wait):
+            # NOTE: iterate as_completed directly; list(...) would wait
+            # for every leg and re-create the fake early stop. The
+            # TimeoutError surfaces mid-iteration when budget expires,
+            # so wrap it in a generator that ends cleanly instead.
+            def _completed():
+                try:
+                    yield from as_completed(pending, timeout=wait)
+                except Exception:
+                    return
+            for fut in _completed():
                 done_any = True
                 pending.discard(fut)
                 name = fut_leg[fut]
@@ -1862,6 +1878,8 @@ def cmd_search_users(args):
                     break
             if not done_any or time.time() >= deadline:
                 break
+    finally:
+        ex.shutdown(wait=False, cancel_futures=True)
     users = sorted(merged.values(),
                    key=lambda u: -u.get("_score", 0))[:count]
     if not users:
@@ -4108,12 +4126,21 @@ def cmd_search(args):
     if early_at is not None:
         leg_notes.append(f"early-return@{early_at:.0f}s")
     merged = []
-    seen_ids = set()
+    seen_ids = {}
     for bucket in buckets:
         for p in bucket:
-            if p["id"] in seen_ids:
+            cur = seen_ids.get(p["id"])
+            if cur is not None:
+                # #17 dedup field merge (2026-12-30): a later bucket may
+                # carry text/stats/date the first copy lacks; fill gaps
+                # instead of dropping the richer duplicate whole.
+                for f in ("text", "date", "handle", "url"):
+                    if p.get(f) and not cur.get(f):
+                        cur[f] = p[f]
+                if p.get("stats") and not cur.get("stats"):
+                    cur["stats"] = p["stats"]
                 continue
-            seen_ids.add(p["id"])
+            seen_ids[p["id"]] = p
             merged.append(p)
     merged = merged[:args.count * 3 + 10]
     if merged:
@@ -4629,16 +4656,33 @@ def _run_probes(jobs, cap=None):
     SKIP rows, in display order. Probes run in parallel daemon
     threads; lines print in the original order, so output matches
     the serial version apart from the timings. A probe still
-    running after `cap` seconds (default 20, XKIT_STATUS_PROBE_CAP,
-    0 = no cap) is reported DOWN instead of waited on: one slow
+    running after `cap` seconds (default 40, XKIT_STATUS_PROBE_CAP,
+    0 = no cap) is reported SLOW instead of waited on: one slow
     channel or a flaky egress must not hold the whole matrix
-    hostage (serial status measured 97s on 2026-12-13)."""
+    hostage (serial status measured 97s on 2026-12-13).
+
+    2026-12-30 bailian: concurrency is bounded (XKIT_STATUS_PROBE_
+    CONCURRENCY, default 6). ~20 unbounded probes sharing one
+    egress/Tor crowded each other out and read as mass DOWN; and a
+    probe merely exceeding the cap is SLOW, not DOWN -- several
+    probes carry internal budgets above the cap (nitter 45-75s,
+    grok 30s), so cap-exceeded never proved the channel dead.
+    Cap aligned 20->40s with the concurrency bound: at cap 20 the
+    semaphore queue ate the budget and OK count fell (paired
+    2026-12-30: old OK 5/8, conc6+cap20 OK 2/6, conc6+cap45
+    OK 8 in 35s, SLOW 0)."""
     import threading
     if cap is None:
         try:
-            cap = float(os.environ.get("XKIT_STATUS_PROBE_CAP", "20"))
+            cap = float(os.environ.get("XKIT_STATUS_PROBE_CAP", "40"))
         except ValueError:
-            cap = 20.0
+            cap = 40.0
+    try:
+        conc = max(1, int(os.environ.get(
+            "XKIT_STATUS_PROBE_CONCURRENCY", "6")))
+    except ValueError:
+        conc = 6
+    sem = threading.Semaphore(conc)
     lines = [None] * len(jobs)
     threads = {}
     for i, (label, fn) in enumerate(jobs):
@@ -4647,7 +4691,8 @@ def _run_probes(jobs, cap=None):
             continue
 
         def work(i=i, label=label, fn=fn):
-            lines[i] = _run_probe(label, fn)
+            with sem:
+                lines[i] = _run_probe(label, fn)
 
         th = threading.Thread(target=work, daemon=True)
         th.start()
@@ -4660,8 +4705,9 @@ def _run_probes(jobs, cap=None):
         th.join(None if deadline is None
                 else max(0.0, deadline - time.time()))
         if lines[i] is None:
-            lines[i] = (f"DOWN {label:<28} probe cap {cap:g}s exceeded "
-                        f"(channel slow or egress flaky; not waited)  "
+            lines[i] = (f"SLOW {label:<28} probe cap {cap:g}s exceeded "
+                        f"(still running at cap; channel not proven "
+                        f"down, raise XKIT_STATUS_PROBE_CAP to wait)  "
                         f"({cap:.1f}s)")
     for line in lines:
         print(line)
@@ -4812,7 +4858,7 @@ def _structured_data(command, text):
     if command=="status":
         probes=[]
         for ln in items:
-            m=re.match(r"(OK|DOWN|SKIP)\s+(\S+)\s*(.*)",ln)
+            m=re.match(r"(OK|DOWN|SLOW|SKIP)\s+(\S+)\s*(.*)",ln)
             if m: probes.append({"status":m.group(1),"channel":m.group(2),"detail":m.group(3).strip()})
         data["channels"]=probes
     elif command in ("trends","hot"):
