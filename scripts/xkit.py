@@ -657,12 +657,30 @@ def print_status_full(s):
 
 # ---------------- read ----------------
 
+def _http_json_retry_truncated(url, timeout=30, attempts=2, backoff=0.35):
+    """Retry a truncated body once on the same leg before falling through.
+
+    Measured 2026-12-29 (issue #15): a ~42KB single-post FxEmbed JSON
+    dropped mid-transfer with a moving cut point (39279/42550, then
+    17775/42551). The body cannot be salvaged like a statuses page, so
+    a short-backoff retry on the same channel is the cheapest recovery;
+    other errors are left unchanged for the existing channel fallback.
+    """
+    for i in range(attempts):
+        try:
+            return http_json(url, timeout)
+        except _TruncatedBody:
+            if i + 1 == attempts:
+                raise
+            time.sleep(backoff * (i + 1))
+
+
 def _read_one(tid, handle=None):
     """Read one post via FxEmbed v2 -> v1. Returns (status, channel, errs);
     status is None when both channels fail. Shared by read and batch."""
     errs = []
     try:
-        d = http_json(f"{FX2}/status/{tid}")
+        d = _http_json_retry_truncated(f"{FX2}/status/{tid}")
         s = d.get("status") or {}
         if s.get("text") is not None:
             return s, "fxembed-v2-status", errs
@@ -670,7 +688,7 @@ def _read_one(tid, handle=None):
     except Exception as e:
         errs.append(f"fxembed v2 status failed: {str(e)[:160]}")
     try:
-        d = http_json(f"{FX1}/status/{tid}")
+        d = _http_json_retry_truncated(f"{FX1}/status/{tid}")
         s = d.get("tweet") or {}
         if s:
             s = dict(s)
