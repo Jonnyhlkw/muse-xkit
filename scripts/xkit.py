@@ -48,7 +48,9 @@ Four capabilities, each with a fixed primary channel + fallback chain:
   followers FxEmbed /2/profile/<h>/followers (cursor paging);
   following same for /following; upstream gaps fail loud
   batch     read many post links from a file (or stdin with '-'),
-            sequential with a delay, one failure never stops the rest
+            bounded-concurrent (default 4, --concurrency 1 = sequential
+            with --delay pacing), output in input order, one failure
+            never stops the rest
   thread    full author thread chain for one post
             (FxEmbed conversation thread array)
   media     list photos/videos of a post or an account's recent
@@ -91,6 +93,8 @@ Environment variables (all optional):
                       (default 40; a probe still running at the cap
                       is reported SLOW, not DOWN; 0 = no cap)
   XKIT_STATUS_PROBE_CONCURRENCY  max probes at once (default 6)
+  XKIT_BATCH_CONCURRENCY  max batch reads at once (default 4, clamp
+                      1..12; 1 = sequential with --delay pacing)
   XKIT_WEIR_CMD       Path to a Weir CLI compatible with
                       `x-search --query Q --max N` / `whoami`
                       (paid credits; bring your own)
@@ -1347,6 +1351,20 @@ def cmd_following(args):
     _cmd_follow(args, "following")
 
 
+def _batch_concurrency(args):
+    """Bounded batch concurrency: --concurrency wins, then
+    XKIT_BATCH_CONCURRENCY, default 4, clamped 1..12; unparseable
+    values fall back to 4. 1 = old sequential pacing (rollback)."""
+    raw = getattr(args, "concurrency", None)
+    if raw is None:
+        raw = os.environ.get("XKIT_BATCH_CONCURRENCY", "4")
+    try:
+        n = int(raw)
+    except (TypeError, ValueError):
+        return 4
+    return max(1, min(12, n))
+
+
 def cmd_batch(args):
     t0 = time.time()
     if args.file == "-":
@@ -1367,21 +1385,38 @@ def cmd_batch(args):
         print("[xkit] batch: no links in input", file=sys.stderr)
         sys.exit(2)
     delay = max(0.0, min(10.0, args.delay))
-    ok = fail = 0
-    for i, ref in enumerate(refs):
-        if i and delay:
-            time.sleep(delay)
+    conc = _batch_concurrency(args)
+
+    def fetch(ref):
         handle, tid = parse_ref(ref)
-        print(f"--- batch {i + 1}/{len(refs)}: {_clean(ref)[:120]}")
         if not tid:
+            return None, None, None  # unparseable marker
+        try:
+            return _read_one(tid, handle)
+        except Exception as e:  # failure isolation: never stop the batch
+            return None, None, [f"unexpected: {str(e)[:160]}"]
+
+    if conc == 1:
+        results = []
+        for i, ref in enumerate(refs):
+            if i and delay:
+                time.sleep(delay)
+            results.append(fetch(ref))
+    else:
+        # Bounded concurrency (the cap is the pacing; --delay only
+        # applies to sequential mode). Results are collected and
+        # printed in input order, so output matches the sequential
+        # version byte for byte apart from elapsed.
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=conc) as ex:
+            results = list(ex.map(fetch, refs))
+    ok = fail = 0
+    for i, (ref, (s, channel, errs)) in enumerate(zip(refs, results)):
+        print(f"--- batch {i + 1}/{len(refs)}: {_clean(ref)[:120]}")
+        if errs is None:
             print("[xkit] batch item failed: could not parse a tweet id")
             fail += 1
-            continue
-        try:
-            s, channel, errs = _read_one(tid, handle)
-        except Exception as e:  # failure isolation: never stop the batch
-            s, channel, errs = None, None, [f"unexpected: {str(e)[:160]}"]
-        if s is not None:
+        elif s is not None:
             print_status_full(s)
             print(f"[xkit] batch item ok channel={channel}")
             ok += 1
@@ -5066,7 +5101,7 @@ def main():
     p = sub.add_parser("thread"); p.add_argument("url"); p.add_argument("--count", type=int, default=50); p.add_argument("--json", action="store_true"); p.set_defaults(fn=cmd_thread)
     p = sub.add_parser("media"); p.add_argument("target", help="post link/id, or @handle for recent media posts"); p.add_argument("--count", type=int, default=20); p.add_argument("--download", default=None, metavar="DIR"); p.add_argument("--json", action="store_true"); p.set_defaults(fn=cmd_media)
     p = sub.add_parser("search-users"); p.add_argument("query"); p.add_argument("--count", type=int, default=10); p.add_argument("--json", action="store_true"); p.set_defaults(fn=cmd_search_users)
-    p = sub.add_parser("batch"); p.add_argument("file", help="file with one post link per line, or - for stdin"); p.add_argument("--delay", type=float, default=0.5); p.add_argument("--json", action="store_true"); p.set_defaults(fn=cmd_batch)
+    p = sub.add_parser("batch"); p.add_argument("file", help="file with one post link per line, or - for stdin"); p.add_argument("--delay", type=float, default=0.5); p.add_argument("--concurrency", type=int, default=None, help="max reads at once (default 4 or XKIT_BATCH_CONCURRENCY, clamp 1..12; 1 = sequential with --delay)"); p.add_argument("--json", action="store_true"); p.set_defaults(fn=cmd_batch)
     args = ap.parse_args()
     _validate_positive("count", getattr(args, "count", None))
     _validate_positive("pages", getattr(args, "pages", None))

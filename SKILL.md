@@ -32,7 +32,7 @@ python3 scripts/xkit.py watch <关键词...> [--count 20]          # 关键词�
 python3 scripts/xkit.py user <handle>                           # 账号资料
 python3 scripts/xkit.py followers <handle> [--count 20]         # 粉丝列表
 python3 scripts/xkit.py following <handle> [--count 20]         # 关注列表
-python3 scripts/xkit.py batch <文件|-> [--delay 0.5]            # 批量读帖
+python3 scripts/xkit.py batch <文件|-> [--concurrency 4]       # 批量读帖（有界并发，1=串行）
 python3 scripts/xkit.py thread <url> [--count 50]               # 作者整串
 python3 scripts/xkit.py media <url|handle> [--download 目录]    # 图视频列表/下载
 python3 scripts/xkit.py search-users "<query>" [--count 10]     # 搜账号

@@ -23,7 +23,7 @@ python3 scripts/xkit.py watch <关键词...> [--count 20]           # 关键词�
 python3 scripts/xkit.py user <handle>                            # 账号资料
 python3 scripts/xkit.py followers <handle> [--count 20]          # 粉丝列表
 python3 scripts/xkit.py following <handle> [--count 20]          # 关注列表
-python3 scripts/xkit.py batch <文件|-> [--delay 0.5]             # 批量读帖（逐行链接）
+python3 scripts/xkit.py batch <文件|-> [--concurrency 4]       # 批量读帖（逐行链接，有界并发）
 python3 scripts/xkit.py thread <链接> [--count 50]               # 作者整串（中段进入自动上溯串头）
 python3 scripts/xkit.py media <链接|handle> [--download 目录]    # 列帖子/账号图视频，--download 真下载
 python3 scripts/xkit.py search-users "<关键词>" [--count 10]     # 搜账号
@@ -45,7 +45,7 @@ python3 scripts/xkit.py search-users "<关键词>" [--count 10]     # 搜账号
 | trends 趋势榜 | trends24.in（全球 + `--region <slug>` 国家页，带发帖量）→ tweets24.com 全球榜备腿（新鲜度门 3 小时，量为 K 级约数；其国家页滞后数天不用）→ getdaytrends.com 备腿（trends24 失败/为空/条数不足时落，量为 K 级约数）；任一腿有数据就出数据，全空时逐腿报状态；区域腿全空时以全球榜兜底并标注；每次运行快照存入状态文件，输出 ▲/▼/NEW 与掉榜名单 |
 | hot 热榜 | newsnow 公开接口（微博/知乎/B站热搜/抖音/头条/百度） |
 | user / followers / following | FxEmbed /2/profile/<h>（user 回退 v1 /<h>）；followers/following 分页取数，上游无数据时明确报错+回退提示，不假装能用 |
-| batch 批量读帖 | 复用 read 通道链逐条读，顺序+间隔限速（默认 0.5s，上限 100 条），单条失败隔离不中断，末尾汇总 ok/fail |
+| batch 批量读帖 | 复用 read 通道链有界并发读（默认并发 4，`--concurrency`/`XKIT_BATCH_CONCURRENCY` 可调、钳制 1..12，上限 100 条），结果按输入原序输出，单条失败隔离不中断，末尾汇总 ok/fail；`--concurrency 1` 回旧串行+`--delay` 间隔限速 |
 | thread 整串 | FxEmbed /2/conversation 的 thread 数组；从串中段进入时沿 replying_to 同作者父链上溯到串头；单帖诚实标注无串 |
 | media 图视频 | 帖子模式列 photos/videos（含引用帖，去重，媒体域名白名单）；账号模式 scrape 过滤带媒体帖；`--download 目录` 真下载（文件名消毒、单文件 50MB 封顶、已存在跳过、失败隔离计数） |
 | search-users 搜账号 | 四腿并行早返回：Nitter f=users（最多 6 实例并行短探活）+ DDG/SearXNG site:x.com 索引档案页 + FxEmbed 精确 handle，25s 预算，handle/名字/简介去重封顶 |
@@ -78,7 +78,7 @@ python3 ~/workspace/custom-skills/muse-xkit/scripts/xkit.py status
 - **Nitter 池自刷新（v2.2）**：实例候选 = 内置表 ∪ status.d420.de 健康数据（预筛）∪ nitter wiki Public 表，两段式真探入池（GET / 过 bot 标记 + 真搜出结果才算可用），30 分钟至多刷一轮、连败两轮冷却 24h、拉取失败回退内置表。社区实例月月翻牌时池子自愈，不用改代码；`status` 的 nitter-pool 行报候选/可用数。`XKIT_NITTER_REFRESH=0` 关刷新，`XKIT_NITTER_HOSTS` 钉死名单。
 - **Tavily 免 Key 腿（v2.3，默认开）**：Tavily 搜索 API 带请求头 `X-Tavily-Access-Mode: keyless` 即可免注册免 Key 直调（共享体验通道、动态频控），`include_domains=["x.com"]` 出 status+article 页。经 Tor 随机电路出站，UA 用客户端标识（浏览器 UA 经 Tor 会被 WAF 判 403）；403/429/200 空 body 换电路重试 ≤3 次。泛词单查（如 bitcoin）只回账号主页链接时自动以「<词> latest」整形重试一次召回 status 页（2026-12-12 实测：bitcoin 20 条全主页 → bitcoin latest 20 条全 status）。索引腿里中文召回最强，补 Exa 的中文短板。2026-12-11 实测独有增量（对 v2.2 合并基线去重）：免费额度 +18 status+2 article、GTA VI +5、リメイク +10。`XKIT_TAVILY=0` 关闭，`XKIT_TAVILY_API_KEY` 可选切 keyed 调用（keyless 429 限流时 status 会明示）。
 - **You.com 免 Key 腿（v2.3，默认开）**：You.com 托管 MCP 的免 Key 端点 `https://api.you.com/mcp/free`，`you-search` 带内联 `site:x.com` 过滤出 status+article 页。经 Tor 随机电路出站；免费档按出口 IP 限流，换电路重试 ≤3 次、channel 行标注 `you(429)`。索引腿里新鲜度最好。2026-12-11 实测独有增量：免费额度 +25、GTA VI +10、リメイク +18。`XKIT_YOU=0` 关闭。
-- **未发布（2026-12-30）**：新增 Parallel 免 Key 腿（默认开）：Parallel 托管 Search MCP（`https://search.parallel.ai/mcp`）匿名可用、无需账号和 Key，查询经本机 Tor 发往 Parallel（只发公开搜索词，敏感查询请 `XKIT_PARALLEL=0` 关闭；无 Tor 时降级直连并明示），结果带发布日期与摘录，合并桶位在 You 之后、Keenable 之前，`status` 新增 `parallel-search` 探针。隔离配对实测（8 查询、两版关 SearXNG 排除混杂）：结果中位 11.5→21 条，耗时中位 22.2→20.2s。`XKIT_PARALLEL_API_KEY` 可选抬匿名限流。同日三件修复——`search-users` 早停修真（慢腿不再拖住整条命令、超时不再崩）；`status` 探针并发限 6（`XKIT_STATUS_PROBE_CONCURRENCY`）、封顶 20s→40s（`XKIT_STATUS_PROBE_CAP`），超封顶报 `SLOW` 不再误报 `DOWN`（status 因此可能跑到约 40s）；搜索去重改为字段合并，后到的富字段（text/date/handle/url/stats）补进先到的副本，不再整条丢弃。
+- **v3.1.0（2026-12-30）**：搜索多一条腿、批量读帖并发化、三件修复。新增 Parallel 免 Key 腿（默认开）：Parallel 托管 Search MCP（`https://search.parallel.ai/mcp`）匿名可用、无需账号和 Key，查询经本机 Tor 发往 Parallel（只发公开搜索词，敏感查询请 `XKIT_PARALLEL=0` 关闭；无 Tor 时降级直连并明示），结果带发布日期与摘录，合并桶位在 You 之后、Keenable 之前，`status` 新增 `parallel-search` 探针。隔离配对实测（8 查询、两版关 SearXNG 排除混杂）：结果中位 11.5→21 条，耗时中位 22.2→20.2s。`XKIT_PARALLEL_API_KEY` 可选抬匿名限流。`batch` 批量读帖改有界并发（默认 4，`--concurrency`/`XKIT_BATCH_CONCURRENCY` 可调、钳制 1..12，`1` 回旧串行+`--delay` 限速），结果按输入原序输出、单条失败隔离不变；配对实测（8 对、mock 每条 0.30–0.50s、12 条含失败与异常）：中位 10.45s→1.33s（-87%），输出与串行版逐字一致（elapsed 除外）。三件修复——`search-users` 早停修真（慢腿不再拖住整条命令、超时不再崩）；`status` 探针并发限 6（`XKIT_STATUS_PROBE_CONCURRENCY`）、封顶 20s→40s（`XKIT_STATUS_PROBE_CAP`），超封顶报 `SLOW` 不再误报 `DOWN`（status 因此可能跑到约 40s）；搜索去重改为字段合并，后到的富字段（text/date/handle/url/stats）补进先到的副本，不再整条丢弃。离线测试 152/152。
 - **v3.0（2026-12-18）**：全结构化输出——十五条命令统一 `--json` 信封（schema_version=1，失败也出 JSON），MCP 十五个工具全部支持 `json:true` 并回 `structuredContent` + `outputSchema`，Agent 不用再解析文本。离线测试 141/141（v3.0.1 修 search/status 信封 channel 为空、异常也出 JSON）。
 - **v2.10（2026-12-18）**：搜索更快、腿更多——hedged deadline + FxEmbed 腿并行 + media extras 封顶，搜索中位耗时 29.1s→19.1s；合并社区 PR #11（外部链接分号分隔敏感参数剥离）、PR #12（感谢 @hzhaoy：MCP scrape/search 支持 JSON 结果）、PR #13（可选 AI/ML API 搜索腿，默认关、按次付费）；新增可选 Keenable 搜索腿（默认关）；search 无 Tor 时自动降级直连并明示缺件。离线测试 131/131。
 - **v2.10（2026-12-18）**：可选 Keenable 搜索腿（默认关，`XKIT_KEENABLE=1` 或设 `XKIT_KEENABLE_API_KEY` 才启用）：POST `api.keenable.ai/v1/search/public`（免 Key，需 `X-Keenable-Title` 头）或 `/v1/search`（`X-API-Key`），查询带内联 `site:x.com`，出 status+article 页；合并优先级在 [you] 之后、[exa] 之前，`status` 未开启时显示 SKIP。不开启时不发任何请求、搜索时序不变。隐私：Keenable 默认数据政策会记录查询、结果、IP 和 UA（https://docs.keenable.ai/data-privacy）。
