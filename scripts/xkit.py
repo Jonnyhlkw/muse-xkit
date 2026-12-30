@@ -4058,6 +4058,79 @@ def _post_ts(post):
     return None
 
 
+_SNOWFLAKE_EPOCH_MS = 1288834974657  # Twitter epoch 2010-11-04
+
+
+def _heat_ts(post, now):
+    """Post timestamp for heat tiering, with fallbacks.
+
+    _post_ts only parses 4 date shapes; several legs emit
+    date-only (YYYY-MM-DD), offset ISO, RFC2822, or no date at
+    all -- all parse to None, so fresh posts fell into the >72h
+    tier under old high-heat posts. The status id is a snowflake
+    carrying its own millisecond timestamp, so recover it from
+    id/url before loose date parsing.
+    XKIT_HEAT_TS_FALLBACK=0 restores _post_ts-only.
+    """
+    ts = _post_ts(post)
+    if ts is not None:
+        return ts
+    if os.environ.get("XKIT_HEAT_TS_FALLBACK", "1") == "0":
+        return None
+    sid = str(post.get("id") or "")
+    if not sid.isdigit():
+        m = TWEET_URL_RE.search(post.get("url") or "")
+        sid = m.group(2) if m else ""
+    if sid.isdigit():
+        ts = ((int(sid) >> 22) + _SNOWFLAKE_EPOCH_MS) / 1000.0
+        if _SNOWFLAKE_EPOCH_MS / 1000.0 <= ts <= now + 86400:
+            return ts
+    date = (post.get("date") or "").strip()
+    if date:
+        import datetime
+        import email.utils
+        try:
+            dt = datetime.datetime.fromisoformat(
+                date.replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=datetime.timezone.utc)
+            return dt.timestamp()
+        except Exception:
+            pass
+        try:
+            dt = email.utils.parsedate_to_datetime(date)
+            if dt is not None:
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=datetime.timezone.utc)
+                return dt.timestamp()
+        except Exception:
+            pass
+    return None
+
+
+def _merge_key(post):
+    """Normalized dedupe key for the search merge.
+
+    The old key was the raw id: an int id and the same id as str
+    counted as two posts, a copy carrying only a url never
+    matched its id-bearing twin, and posts with neither id nor
+    url all collapsed onto one key and swallowed each other.
+    Key: str(id); else status id extracted from url; else the
+    url itself; else "" (unprovable duplicate -- caller keeps
+    all). XKIT_MERGE_DEDUP_NORM=0 restores the raw id key.
+    """
+    if os.environ.get("XKIT_MERGE_DEDUP_NORM", "1") == "0":
+        return post.get("id")
+    pid = str(post.get("id") or "")
+    if pid:
+        return pid
+    url = post.get("url") or ""
+    m = TWEET_URL_RE.search(url)
+    if m:
+        return m.group(2)
+    return url
+
+
 def _zh_heat_order(posts):
     """Order Chinese merges: last-72h tier first, likes desc within.
 
@@ -4068,7 +4141,7 @@ def _zh_heat_order(posts):
     now = time.time()
 
     def key(p):
-        ts = _post_ts(p)
+        ts = _heat_ts(p, now)
         tier = 0 if (ts is not None and now - ts <= 72 * 3600) else 1
         return (tier, -_likes_num(p))
 
@@ -4178,6 +4251,29 @@ def cmd_search(args):
     # status pages), deduped by status id, capped at 3*count+10 so
     # index extras surface.
     import threading
+    leg_errors = {}
+
+    def _guard(name, fn, done):
+        # Record the failure class: notes must distinguish a leg
+        # that raised (bug/config) from one that timed out or
+        # returned empty -- an unguarded raise killed the thread
+        # before done.set(), so it was mislabeled timeout.
+        try:
+            fn()
+        except Exception as e:
+            leg_errors[name] = type(e).__name__
+        finally:
+            done.set()
+
+    def _err_note(name, label):
+        if name in leg_errors and \
+                os.environ.get("XKIT_LEG_ERROR_LABELS", "1") != "0":
+            return f"{label}(error:{leg_errors[name]})"
+        return None
+
+    def _timeout_note(name, label):
+        return _err_note(name, label) or f"{label}(timeout)"
+
     sx = {}
     sx_done = threading.Event()
 
@@ -4276,20 +4372,20 @@ def cmd_search(args):
                     pl_done]
     if kn_on:
         index_events.append(kn_done)
-        threading.Thread(target=_kn_leg, daemon=True).start()
+        threading.Thread(target=_guard, args=('kn', _kn_leg, kn_done), daemon=True).start()
     if am_on:
         index_events.append(am_done)
-        threading.Thread(target=_am_leg, daemon=True).start()
+        threading.Thread(target=_guard, args=('am', _am_leg, am_done), daemon=True).start()
 
-    threading.Thread(target=_sx_leg, daemon=True).start()
-    threading.Thread(target=_nt_leg, daemon=True).start()
-    threading.Thread(target=_ex_leg, daemon=True).start()
-    threading.Thread(target=_dd_leg, daemon=True).start()
-    threading.Thread(target=_sp_leg, daemon=True).start()
-    threading.Thread(target=_tv_leg, daemon=True).start()
-    threading.Thread(target=_yu_leg, daemon=True).start()
-    threading.Thread(target=_pl_leg, daemon=True).start()
-    threading.Thread(target=_fx_leg, daemon=True).start()
+    threading.Thread(target=_guard, args=('sx', _sx_leg, sx_done), daemon=True).start()
+    threading.Thread(target=_guard, args=('nt', _nt_leg, nt_done), daemon=True).start()
+    threading.Thread(target=_guard, args=('ex', _ex_leg, ex_done), daemon=True).start()
+    threading.Thread(target=_guard, args=('dd', _dd_leg, dd_done), daemon=True).start()
+    threading.Thread(target=_guard, args=('sp', _sp_leg, sp_done), daemon=True).start()
+    threading.Thread(target=_guard, args=('tv', _tv_leg, tv_done), daemon=True).start()
+    threading.Thread(target=_guard, args=('yu', _yu_leg, yu_done), daemon=True).start()
+    threading.Thread(target=_guard, args=('pl', _pl_leg, pl_done), daemon=True).start()
+    threading.Thread(target=_guard, args=('fx', _fx_leg, fx_done), daemon=True).start()
     index_ready_at = None
     early_at = None
     while time.time() - t0 < 80:
@@ -4310,8 +4406,9 @@ def cmd_search(args):
             ids = set()
             for leg in (nt, sx, dd, sp, tv, yu, pl, kn, am, ex, fx):
                 for p in leg.get("posts") or []:
-                    if p.get("id"):
-                        ids.add(p["id"])
+                    k = _merge_key(p)
+                    if k:
+                        ids.add(k)
             if _search_early_return(len(ids), args.count, index_done,
                                     time.time() - t0,
                                     nitter_done=nt_done.is_set()):
@@ -4323,70 +4420,76 @@ def cmd_search(args):
     if nt.get("posts") and nt.get("full"):
         buckets.append(nt["posts"])
         leg_notes.append(f"nitter({nt['host']},{nt['mode']})={len(nt['posts'])}")
+    elif _err_note("nt", "nitter"):
+        leg_notes.append(_err_note("nt", "nitter"))
     if sx.get("posts"):
         buckets.append(sx["posts"])
         lang = _SEARXNG_LANG[detect_lang(args.query)]
         leg_notes.append(f"searxng(lang={lang})={len(sx['posts'])}")
+    elif _err_note("sx", "searxng"):
+        leg_notes.append(_err_note("sx", "searxng"))
     if dd.get("posts"):
         buckets.append(dd["posts"])
         leg_notes.append(f"{_leg_label('ddg', _ddg_tor_addr())}={len(dd['posts'])}")
     elif dd.get("status") in ("202", "fail", "empty"):
         leg_notes.append(f"{_leg_label('ddg', _ddg_tor_addr())}({dd['status']})")
-    elif not dd_done.is_set():
-        leg_notes.append(f"{_leg_label('ddg', _ddg_tor_addr())}(timeout)")
+    elif ('dd' in leg_errors or not dd_done.is_set()):
+        leg_notes.append(_timeout_note('dd', _leg_label('ddg', _ddg_tor_addr())))
     if sp.get("posts"):
         buckets.append(sp["posts"])
         leg_notes.append(f"{_leg_label('startpage', _sp_tor_addr())}={len(sp['posts'])}")
     elif sp.get("status") in ("pow-fail", "fail", "empty"):
         leg_notes.append(f"{_leg_label('startpage', _sp_tor_addr())}({sp['status']})")
-    elif not sp_done.is_set():
-        leg_notes.append(f"{_leg_label('startpage', _sp_tor_addr())}(timeout)")
+    elif ('sp' in leg_errors or not sp_done.is_set()):
+        leg_notes.append(_timeout_note('sp', _leg_label('startpage', _sp_tor_addr())))
     if tv.get("posts"):
         buckets.append(tv["posts"])
         leg_notes.append(f"{_leg_label('tavily', _ddg_tor_addr())}={len(tv['posts'])}")
     elif tv.get("status") in ("403", "429", "empty-body", "nostatus",
                               "fail", "empty"):
         leg_notes.append(f"{_leg_label('tavily', _ddg_tor_addr())}({tv['status']})")
-    elif not tv_done.is_set():
-        leg_notes.append(f"{_leg_label('tavily', _ddg_tor_addr())}(timeout)")
+    elif ('tv' in leg_errors or not tv_done.is_set()):
+        leg_notes.append(_timeout_note('tv', _leg_label('tavily', _ddg_tor_addr())))
     if yu.get("posts"):
         buckets.append(yu["posts"])
         leg_notes.append(f"{_leg_label('you', _ddg_tor_addr())}={len(yu['posts'])}")
     elif yu.get("status") in ("429", "fail", "empty"):
         leg_notes.append(f"{_leg_label('you', _ddg_tor_addr())}({yu['status']})")
-    elif not yu_done.is_set():
-        leg_notes.append(f"{_leg_label('you', _ddg_tor_addr())}(timeout)")
+    elif ('yu' in leg_errors or not yu_done.is_set()):
+        leg_notes.append(_timeout_note('yu', _leg_label('you', _ddg_tor_addr())))
     if pl.get("posts"):
         buckets.append(pl["posts"])
         leg_notes.append(f"{_leg_label('parallel', _ddg_tor_addr())}={len(pl['posts'])}")
     elif pl.get("status") in ("429", "nostatus", "fail", "empty"):
         leg_notes.append(f"{_leg_label('parallel', _ddg_tor_addr())}({pl['status']})")
-    elif not pl_done.is_set():
-        leg_notes.append(f"{_leg_label('parallel', _ddg_tor_addr())}(timeout)")
+    elif ('pl' in leg_errors or not pl_done.is_set()):
+        leg_notes.append(_timeout_note('pl', _leg_label('parallel', _ddg_tor_addr())))
     if kn.get("posts"):
         buckets.append(kn["posts"])
         leg_notes.append(f"{_leg_label('keenable', _ddg_tor_addr())}={len(kn['posts'])}")
     elif kn.get("status") in ("429", "nostatus", "fail", "empty"):
         leg_notes.append(f"{_leg_label('keenable', _ddg_tor_addr())}({kn['status']})")
-    elif kn_on and not kn_done.is_set():
-        leg_notes.append(f"{_leg_label('keenable', _ddg_tor_addr())}(timeout)")
+    elif kn_on and ('kn' in leg_errors or not kn_done.is_set()):
+        leg_notes.append(_timeout_note('kn', _leg_label('keenable', _ddg_tor_addr())))
     if am.get("posts"):
         buckets.append(am["posts"])
         leg_notes.append(f"aimlapi={len(am['posts'])}")
     elif am.get("status") in ("401", "402", "429", "nostatus", "fail", "empty"):
         leg_notes.append(f"aimlapi({am['status']})")
-    elif am_on and not am_done.is_set():
-        leg_notes.append("aimlapi(timeout)")
+    elif am_on and ("am" in leg_errors or not am_done.is_set()):
+        leg_notes.append(_timeout_note("am", "aimlapi"))
     if ex.get("posts"):
         buckets.append(ex["posts"])
         leg_notes.append(f"exa={len(ex['posts'])}")
     elif ex.get("status") in ("429", "fail", "empty"):
         leg_notes.append(f"exa({ex['status']})")
-    elif not ex_done.is_set():
-        leg_notes.append("exa(timeout)")
+    elif "ex" in leg_errors or not ex_done.is_set():
+        leg_notes.append(_timeout_note("ex", "exa"))
     if fx.get("posts"):
         buckets.append(fx["posts"])
         leg_notes.append(f"fxsearch={len(fx['posts'])}")
+    elif _err_note("fx", "fxsearch"):
+        leg_notes.append(_err_note("fx", "fxsearch"))
     if nt.get("posts") and not nt.get("full"):
         buckets.append(nt["posts"])
         leg_notes.append(f"nitter({nt['host']},decomposed partial-match)={len(nt['posts'])}")
@@ -4394,9 +4497,11 @@ def cmd_search(args):
         leg_notes.append(f"early-return@{early_at:.0f}s")
     merged = []
     seen_ids = {}
+    norm_on = os.environ.get("XKIT_MERGE_DEDUP_NORM", "1") != "0"
     for bucket in buckets:
         for p in bucket:
-            cur = seen_ids.get(p["id"])
+            pid = _merge_key(p)
+            cur = seen_ids.get(pid) if (pid or not norm_on) else None
             if cur is not None:
                 # #17 dedup field merge (2026-12-30): a later bucket may
                 # carry text/stats/date the first copy lacks; fill gaps
@@ -4407,7 +4512,8 @@ def cmd_search(args):
                 if p.get("stats") and not cur.get("stats"):
                     cur["stats"] = p["stats"]
                 continue
-            seen_ids[p["id"]] = p
+            if pid or not norm_on:
+                seen_ids[pid] = p
             merged.append(p)
     merged = merged[:args.count * 3 + 10]
     if merged:
