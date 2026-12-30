@@ -105,6 +105,17 @@ Environment variables (all optional):
                       disables pool auto-refresh: the list is pinned)
   XKIT_NITTER_REFRESH 0 disables Nitter pool auto-refresh (built-in
                       pool only)
+  XKIT_SCRAPE_NITTER  0 disables the Nitter user-timeline scrape
+                      fallback (after FxEmbed and RSSHub)
+  XKIT_NITTER_BENCH_S seconds a Nitter instance that just failed at
+                      host level (0/403/429/5xx) is demoted to the
+                      back of the fallback queue (default 120;
+                      0 disables demotion; still tried, only
+                      reordered)
+  XKIT_PROXY_FIRST    1 tries the configured/auto-detected Tor
+                      proxy before the direct fetch in http_get
+                      (default 0: direct first, proxy retry; use
+                      when the direct path is dead or unwanted)
   XKIT_DDG            0 disables the DuckDuckGo html search leg
   XKIT_DDG_TOR        Tor SOCKS address for the DDG/Tavily/You legs
                       (default: XKIT_TOR_PROXY or 127.0.0.1:9050;
@@ -441,6 +452,29 @@ def _curl_header_config(headers):
     return ("\n".join(lines) + "\n").encode("utf-8")
 
 
+def _fetch_via_proxy(url, timeout, proxy):
+    """One fetch through the SOCKS5 proxy; raises on any failure.
+
+    Random SOCKS isolation credentials land the attempt on a fresh
+    Tor circuit: upstream 404/403 bursts are often exit-IP-shaped
+    (measured 2026-12-12: FxEmbed statuses 404 on one exit, 200 on
+    another)."""
+    if "://" in proxy:
+        proxy_arg = ["--proxy", proxy]
+    else:
+        proxy_arg = ["--proxy", f"socks5h://{os.urandom(4).hex()}:x@{proxy}"]
+    p = subprocess.run(["curl", "-s", "-m", str(timeout)] + proxy_arg +
+                       ["--proto", "=https", "--proto-redir", "=https",
+                        "--globoff", "--max-filesize", str(MAX_BODY),
+                        "-A", UA, "-w", "\n%{http_code}", "--", url],
+                       capture_output=True, timeout=timeout + 10)
+    body, _, code = p.stdout.rpartition(b"\n")
+    if p.returncode != 0 or not code.strip().isdigit() or int(code) >= 400:
+        raise OSError(f"proxy fetch failed (curl rc={p.returncode}, "
+                      f"http={code.strip().decode('utf-8', 'replace') or '?'})")
+    return int(code), body
+
+
 def http_get(url, timeout=30):
     # When a Tor retry is known to be available (configured, or
     # auto-detected earlier in this process), do not let a dead
@@ -449,6 +483,17 @@ def http_get(url, timeout=30):
     # to the deadline, and status probes were capped DOWN while
     # the Tor retry would have succeeded seconds later.
     known_proxy = TOR_PROXY or _TOR_AUTOPROBE_CACHE
+    if os.environ.get("XKIT_PROXY_FIRST", "0") == "1" and known_proxy:
+        # Opt-in proxy-first: when the direct path is dead or
+        # unwanted, do not spend a direct attempt (and its wait)
+        # before every fetch. Proxy failure falls back to the
+        # direct path, so output semantics are unchanged.
+        try:
+            return _fetch_via_proxy(url, timeout, known_proxy)
+        except Exception:
+            print("[xkit] proxy-first fetch failed; falling back to "
+                  "direct", file=sys.stderr)
+            return _fetch_via_child(url, timeout)
     direct_timeout = min(timeout, 10) if known_proxy else timeout
     try:
         return _fetch_via_child(url, direct_timeout)
@@ -459,21 +504,10 @@ def http_get(url, timeout=30):
         # One retry through the SOCKS5 proxy (configured via
         # XKIT_TOR_PROXY, or a local Tor auto-detected at
         # 127.0.0.1:9050), useful when the direct egress path is
-        # flaky. Random SOCKS isolation credentials land the retry
-        # on a fresh Tor circuit: upstream 404/403 bursts are often
-        # exit-IP-shaped (measured 2026-12-12: FxEmbed statuses 404
-        # on one exit, 200 on another).
-        if "://" in proxy:
-            proxy_arg = ["--proxy", proxy]
-        else:
-            proxy_arg = ["--proxy", f"socks5h://{os.urandom(4).hex()}:x@{proxy}"]
-        p = subprocess.run(["curl", "-s", "-m", str(timeout)] + proxy_arg +
-                           ["--proto", "=https", "--proto-redir", "=https",
-                            "--globoff", "--max-filesize", str(MAX_BODY),
-                            "-A", UA, "-w", "\n%{http_code}", "--", url],
-                           capture_output=True, timeout=timeout + 10)
-        body, _, code = p.stdout.rpartition(b"\n")
-        if p.returncode != 0 or not code.strip().isdigit() or int(code) >= 400:
+        # flaky.
+        try:
+            code, body = _fetch_via_proxy(url, timeout, proxy)
+        except Exception:
             # Re-raise the direct error (a _TruncatedBody keeps its
             # partial bytes for callers that can salvage).
             raise direct_err
@@ -481,7 +515,7 @@ def http_get(url, timeout=30):
             "auto-detected local Tor 127.0.0.1:9050"
         print(f"[xkit] direct fetch failed; retried via Tor ({via})",
               file=sys.stderr)
-        return int(code), body
+        return code, body
 
 
 def http_json(url, timeout=30):
@@ -1150,6 +1184,89 @@ def scrape_rsshub(handle, count):
 
 
 
+_NITTER_BENCH = {}          # host -> demoted-until epoch (host-level fail)
+_NITTER_BENCH_LOCK = _threading.Lock()
+
+
+def _nitter_bench_ttl():
+    try:
+        return max(0, min(3600, int(os.environ.get(
+            "XKIT_NITTER_BENCH_S", "120"))))
+    except ValueError:
+        return 120
+
+
+def _nitter_bench_order(hosts):
+    """Recently host-failed instances go to the back of the queue.
+
+    Demoted hosts are still tried (reorder only, never dropped):
+    one dead instance should not eat its full timeout ahead of a
+    live one for every account in a batch. 404 / 200-empty are
+    account-level answers and never demote (see _nitter_bench_note).
+    """
+    ttl = _nitter_bench_ttl()
+    if ttl <= 0:
+        return list(hosts)
+    now = time.time()
+    with _NITTER_BENCH_LOCK:
+        return ([h for h in hosts if _NITTER_BENCH.get(h, 0) <= now] +
+                [h for h in hosts if _NITTER_BENCH.get(h, 0) > now])
+
+
+def _nitter_bench_note(host, code):
+    if _nitter_bench_ttl() <= 0:
+        return
+    with _NITTER_BENCH_LOCK:
+        if code == 200:
+            _NITTER_BENCH.pop(host, None)
+        elif code == 0 or code in (403, 429) or code >= 500:
+            _NITTER_BENCH[host] = time.time() + _nitter_bench_ttl()
+
+
+def scrape_nitter(handle, count):
+    """Nitter user-timeline fallback for scrape (best effort).
+
+    Tries pool-ordered instances (bench-demoted ones last) until
+    one yields own-handle posts; each host is bounded so a dead
+    instance cannot stack minutes. Returns (posts, host_or_None)
+    with posts in the scrape shape."""
+    if os.environ.get("XKIT_SCRAPE_NITTER", "1") == "0":
+        return [], None
+    try:
+        hosts = _nitter_pool_ordered()[:6]
+    except Exception:
+        hosts = list(NITTER_INSTANCES)[:6]
+    for host in _nitter_bench_order(
+            [h for h in hosts if _valid_nitter_host(h)]):
+        if not _host_is_public(host):
+            continue
+        code, text = _curl_get(f"https://{host}/{handle}",
+                               timeout=15, tor_timeout=15)
+        _nitter_bench_note(host, code)
+        if code != 200 or not text:
+            continue
+        posts = []
+        for p in _parse_nitter_search(text):
+            if (p.get("handle") or "").lower() != handle.lower():
+                continue
+            stats = p.get("stats") or {}
+            posts.append({
+                "id": p.get("id", ""), "url": p.get("url", ""),
+                "text": p.get("text", ""),
+                "created_at": p.get("date", ""),
+                "author": {"screen_name": handle},
+                "likes": stats.get("likes", "0"),
+                "reposts": stats.get("reposts", "0"),
+                "replies": stats.get("replies", "0"),
+                "bookmarks": "0"})
+            if len(posts) >= count:
+                break
+        if posts:
+            return posts, host
+    return [], None
+
+
+
 def _scrape_note(handle, requested, posts, include_replies, meta=None):
     """One-line caliber note for scrape output: what was asked, what
     came back, and what the timeline actually contains. The fxembed
@@ -1203,6 +1320,14 @@ def cmd_scrape(args):
                 channel = "rsshub-twitter-user"
         except Exception as e:
             print(f"[xkit] rsshub failed: {str(e)[:160]}", file=sys.stderr)
+    if not posts:
+        try:
+            posts, nitter_host = scrape_nitter(h, args.count)
+            if posts:
+                channel = f"nitter:{nitter_host}"
+        except Exception as e:
+            print(f"[xkit] nitter fallback failed: {str(e)[:160]}",
+                  file=sys.stderr)
     if not posts:
         print(f"[xkit] scrape failed for @{h} on all channels")
         print(f"[xkit] channel=none elapsed={time.time()-t0:.1f}s")
