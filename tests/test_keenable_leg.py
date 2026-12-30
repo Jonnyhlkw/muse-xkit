@@ -83,7 +83,7 @@ class KeenableLegTest(unittest.TestCase):
         self.assertEqual(posts[0]["engine"], "keenable")
         self.assertEqual(posts[0]["date"], "2026-12-13")
         self.assertNotIn("\n", posts[0]["text"])
-        cmd, stdin = self.calls[0]
+        cmd, stdin = [c for c in self.calls if "keenable" in c[0][-1]][0]
         self.assertEqual(cmd[-1], "https://api.keenable.ai/v1/search/public")
         self.assertNotIn("--proxy", cmd)  # no Tor here: direct fallback
         payload = json.loads(cmd[cmd.index("-d") + 1])
@@ -98,7 +98,7 @@ class KeenableLegTest(unittest.TestCase):
                 redirect_stderr(io.StringIO()):
             posts, status = x.search_keenable("bitcoin", 1)
         self.assertEqual((len(posts), status), (1, "ok"))
-        cmd, stdin = self.calls[0]
+        cmd, stdin = [c for c in self.calls if "keenable" in c[0][-1]][0]
         self.assertEqual(cmd[-1], "https://api.keenable.ai/v1/search")
         self.assertNotIn("kn-secret-777", " ".join(cmd))
         self.assertIn(b"X-API-Key: kn-secret-777", stdin)

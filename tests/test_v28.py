@@ -23,22 +23,22 @@ class ProbeCapTest(unittest.TestCase):
 
     def test_slow_probe_capped_not_waited(self):
         def slow():
-            time.sleep(5)
+            time.sleep(2)
             return True, "late"
         out, elapsed = self.run_probes(
             [("fast", lambda: (True, "ok")), ("slow", slow),
-             (None, "SKIP x")], cap=0.5)
-        self.assertLess(elapsed, 2)
+             (None, "SKIP x")], cap=0.1)
+        self.assertLess(elapsed, 1)
         lines = out.strip().splitlines()
         self.assertTrue(lines[0].startswith("OK   fast"))
         self.assertTrue(lines[1].startswith("DOWN slow"))
-        self.assertIn("probe cap 0.5s exceeded", lines[1])
+        self.assertIn("probe cap 0.1s exceeded", lines[1])
         self.assertEqual(lines[2], "SKIP x")
 
     def test_no_cap_waits(self):
         out, elapsed = self.run_probes(
-            [("a", lambda: (time.sleep(0.3), (True, "ok"))[1])], cap=0)
-        self.assertGreaterEqual(elapsed, 0.3)
+            [("a", lambda: (time.sleep(0.1), (True, "ok"))[1])], cap=0)
+        self.assertGreaterEqual(elapsed, 0.1)
         self.assertIn("OK   a", out)
 
 

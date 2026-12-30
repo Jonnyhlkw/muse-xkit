@@ -19,9 +19,15 @@ class EnvelopeTests(unittest.TestCase):
             else: code=0
         return code,json.loads(out.getvalue()),err.getvalue()
     def test_all_commands_accept_json_flag(self):
+        # In-process help formatting: spawning 15 interpreters just to read
+        # --help was ~60% of the whole suite's wall time. One real
+        # subprocess smoke below keeps entrypoint coverage.
+        sub=[a for a in x.build_parser()._actions if hasattr(a,"choices") and a.choices][0]
+        self.assertEqual(sorted(sub.choices),sorted(COMMANDS))
         for cmd in COMMANDS:
-            p=subprocess.run([sys.executable,str(ROOT/"scripts"/"xkit.py"),cmd,"--help"],capture_output=True,text=True)
-            self.assertIn("--json",p.stdout,cmd)
+            self.assertIn("--json",sub.choices[cmd].format_help(),cmd)
+        p=subprocess.run([sys.executable,str(ROOT/"scripts"/"xkit.py"),"search","--help"],capture_output=True,text=True)
+        self.assertIn("--json",p.stdout)
     def test_text_command_envelope(self):
         def fn(a): print(" 1. Alpha  10K"); print("[xkit] channel=trends24 elapsed=1.2s")
         code,d,err=self.run_json("trends",fn)

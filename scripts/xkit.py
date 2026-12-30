@@ -4871,7 +4871,7 @@ def _run_json(args):
     if code: sys.exit(code)
 
 
-def main():
+def build_parser():
     ap = argparse.ArgumentParser(prog="xkit")
     sub = ap.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("read"); p.add_argument("url"); p.add_argument("--media", action="store_true"); p.add_argument("--json", action="store_true"); p.set_defaults(fn=cmd_read)
@@ -4889,7 +4889,11 @@ def main():
     p = sub.add_parser("media"); p.add_argument("target", help="post link/id, or @handle for recent media posts"); p.add_argument("--count", type=int, default=20); p.add_argument("--download", default=None, metavar="DIR"); p.add_argument("--json", action="store_true"); p.set_defaults(fn=cmd_media)
     p = sub.add_parser("search-users"); p.add_argument("query"); p.add_argument("--count", type=int, default=10); p.add_argument("--json", action="store_true"); p.set_defaults(fn=cmd_search_users)
     p = sub.add_parser("batch"); p.add_argument("file", help="file with one post link per line, or - for stdin"); p.add_argument("--delay", type=float, default=0.5); p.add_argument("--json", action="store_true"); p.set_defaults(fn=cmd_batch)
-    args = ap.parse_args()
+    return ap
+
+
+def main():
+    args = build_parser().parse_args()
     _validate_positive("count", getattr(args, "count", None))
     _validate_positive("pages", getattr(args, "pages", None))
     if getattr(args, "json", False):

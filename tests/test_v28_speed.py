@@ -68,7 +68,7 @@ class ParallelProbes(unittest.TestCase):
 
     def test_actually_parallel(self):
         def slow():
-            time.sleep(0.3)
+            time.sleep(0.15)
             return True, "ok"
 
         jobs = [(f"probe-{i}", slow) for i in range(8)]
@@ -77,7 +77,7 @@ class ParallelProbes(unittest.TestCase):
         with redirect_stdout(buf):
             x._run_probes(jobs)
         elapsed = time.time() - t0
-        self.assertLess(elapsed, 1.2)  # serial would be 2.4s
+        self.assertLess(elapsed, 0.6)  # serial would be 1.2s
         self.assertEqual(len(buf.getvalue().splitlines()), 8)
 
 
