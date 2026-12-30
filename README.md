@@ -78,7 +78,7 @@ python3 ~/workspace/custom-skills/muse-xkit/scripts/xkit.py status
 - **Nitter 池自刷新（v2.2）**：实例候选 = 内置表 ∪ status.d420.de 健康数据（预筛）∪ nitter wiki Public 表，两段式真探入池（GET / 过 bot 标记 + 真搜出结果才算可用），30 分钟至多刷一轮、连败两轮冷却 24h、拉取失败回退内置表。社区实例月月翻牌时池子自愈，不用改代码；`status` 的 nitter-pool 行报候选/可用数。`XKIT_NITTER_REFRESH=0` 关刷新，`XKIT_NITTER_HOSTS` 钉死名单。
 - **Tavily 免 Key 腿（v2.3，默认开）**：Tavily 搜索 API 带请求头 `X-Tavily-Access-Mode: keyless` 即可免注册免 Key 直调（共享体验通道、动态频控），`include_domains=["x.com"]` 出 status+article 页。经 Tor 随机电路出站，UA 用客户端标识（浏览器 UA 经 Tor 会被 WAF 判 403）；403/429/200 空 body 换电路重试 ≤3 次。泛词单查（如 bitcoin）只回账号主页链接时自动以「<词> latest」整形重试一次召回 status 页（2026-12-12 实测：bitcoin 20 条全主页 → bitcoin latest 20 条全 status）。索引腿里中文召回最强，补 Exa 的中文短板。2026-12-11 实测独有增量（对 v2.2 合并基线去重）：免费额度 +18 status+2 article、GTA VI +5、リメイク +10。`XKIT_TAVILY=0` 关闭，`XKIT_TAVILY_API_KEY` 可选切 keyed 调用（keyless 429 限流时 status 会明示）。
 - **You.com 免 Key 腿（v2.3，默认开）**：You.com 托管 MCP 的免 Key 端点 `https://api.you.com/mcp/free`，`you-search` 带内联 `site:x.com` 过滤出 status+article 页。经 Tor 随机电路出站；免费档按出口 IP 限流，换电路重试 ≤3 次、channel 行标注 `you(429)`。索引腿里新鲜度最好。2026-12-11 实测独有增量：免费额度 +25、GTA VI +10、リメイク +18。`XKIT_YOU=0` 关闭。
-- **未发布（2026-12-30）**：三件修复——`search-users` 早停修真（慢腿不再拖住整条命令、超时不再崩）；`status` 探针并发限 6（`XKIT_STATUS_PROBE_CONCURRENCY`）、封顶 20s→40s（`XKIT_STATUS_PROBE_CAP`），超封顶报 `SLOW` 不再误报 `DOWN`（status 因此可能跑到约 40s）；搜索去重改为字段合并，后到的富字段（text/date/handle/url/stats）补进先到的副本，不再整条丢弃。
+- **未发布（2026-12-30）**：新增 Parallel 免 Key 腿（默认开）：Parallel 托管 Search MCP（`https://search.parallel.ai/mcp`）匿名可用、无需账号和 Key，查询经本机 Tor 发往 Parallel（只发公开搜索词，敏感查询请 `XKIT_PARALLEL=0` 关闭；无 Tor 时降级直连并明示），结果带发布日期与摘录，合并桶位在 You 之后、Keenable 之前，`status` 新增 `parallel-search` 探针。隔离配对实测（8 查询、两版关 SearXNG 排除混杂）：结果中位 11.5→21 条，耗时中位 22.2→20.2s。`XKIT_PARALLEL_API_KEY` 可选抬匿名限流。同日三件修复——`search-users` 早停修真（慢腿不再拖住整条命令、超时不再崩）；`status` 探针并发限 6（`XKIT_STATUS_PROBE_CONCURRENCY`）、封顶 20s→40s（`XKIT_STATUS_PROBE_CAP`），超封顶报 `SLOW` 不再误报 `DOWN`（status 因此可能跑到约 40s）；搜索去重改为字段合并，后到的富字段（text/date/handle/url/stats）补进先到的副本，不再整条丢弃。
 - **v3.0（2026-12-18）**：全结构化输出——十五条命令统一 `--json` 信封（schema_version=1，失败也出 JSON），MCP 十五个工具全部支持 `json:true` 并回 `structuredContent` + `outputSchema`，Agent 不用再解析文本。离线测试 141/141（v3.0.1 修 search/status 信封 channel 为空、异常也出 JSON）。
 - **v2.10（2026-12-18）**：搜索更快、腿更多——hedged deadline + FxEmbed 腿并行 + media extras 封顶，搜索中位耗时 29.1s→19.1s；合并社区 PR #11（外部链接分号分隔敏感参数剥离）、PR #12（感谢 @hzhaoy：MCP scrape/search 支持 JSON 结果）、PR #13（可选 AI/ML API 搜索腿，默认关、按次付费）；新增可选 Keenable 搜索腿（默认关）；search 无 Tor 时自动降级直连并明示缺件。离线测试 131/131。
 - **v2.10（2026-12-18）**：可选 Keenable 搜索腿（默认关，`XKIT_KEENABLE=1` 或设 `XKIT_KEENABLE_API_KEY` 才启用）：POST `api.keenable.ai/v1/search/public`（免 Key，需 `X-Keenable-Title` 头）或 `/v1/search`（`X-API-Key`），查询带内联 `site:x.com`，出 status+article 页；合并优先级在 [you] 之后、[exa] 之前，`status` 未开启时显示 SKIP。不开启时不发任何请求、搜索时序不变。隐私：Keenable 默认数据政策会记录查询、结果、IP 和 UA（https://docs.keenable.ai/data-privacy）。
@@ -180,6 +180,8 @@ python3 scripts/xkit.py read https://x.com/jack/status/20
 | `XKIT_TAVILY` | Tavily 免 Key 腿开关（默认开，`=0` 关闭） |
 | `XKIT_TAVILY_API_KEY` | Tavily API Key（可选；不设走 keyless 免 Key 调用） |
 | `XKIT_YOU` | You.com 免 Key 腿开关（默认开，`=0` 关闭） |
+| `XKIT_PARALLEL` | Parallel 免 Key 腿开关（默认开，查询经 Tor 发往 Parallel、只发公开搜索词，`=0` 关闭） |
+| `XKIT_PARALLEL_API_KEY` | Parallel API Key（可选，抬匿名限流；不设走匿名） |
 | `XKIT_KEENABLE` | Keenable 搜索腿开关（**默认关**，`=1` 开启；免 Key、按出口 IP 限流，路由同 Tavily/You 腿） |
 | `XKIT_KEENABLE_API_KEY` | Keenable API Key（可选；设了即开启该腿并改走带 Key 端点） |
 | `XKIT_AIMLAPI_API_KEY` | AI/ML API Key（可选；设了即开启 AI/ML API Toolbox 搜索腿，**默认关、按次付费**，只直连 `tools.aimlapi.com`） |

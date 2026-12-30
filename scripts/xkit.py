@@ -3465,6 +3465,97 @@ def search_you(query, count):
     return [], "fail"
 
 
+
+# ---------------- Parallel keyless leg (2026-12-30 bailian2) ----------------
+# Parallel's hosted Search MCP (https://search.parallel.ai/mcp) is
+# anonymous-free, no API key (docs.parallel.ai/integrations/mcp/
+# search-mcp). Measured 2026-12-30 via Tor: tools/call web_search
+# with a site:x.com query returned 10-11 x.com status URLs in ~1.5s
+# with publish_date + excerpts; direct from this VM timed out, so it
+# routes like the Tavily/You legs (Tor first, direct fallback).
+# session_id is a fresh random hex per process (free-tier rate-limit
+# correlation only). Queries sent are public search words only.
+# XKIT_PARALLEL=0 disables; XKIT_PARALLEL_API_KEY lifts limits.
+
+_PARALLEL_MCP_URL = "https://search.parallel.ai/mcp"
+_PARALLEL_SESSION = os.urandom(16).hex()
+
+
+def search_parallel(query, count):
+    """Parallel anonymous Search MCP leg. Returns (posts, status).
+
+    status: ok / empty / nostatus / 429 / fail / off. Never raises.
+    """
+    if os.environ.get("XKIT_PARALLEL", "1") == "0":
+        return [], "off"
+    payload = {"jsonrpc": "2.0", "id": 4, "method": "tools/call",
+               "params": {"name": "web_search",
+                          "arguments": {
+                              "objective": "Find X posts about: " + query,
+                              "search_queries": ["site:x.com " + query],
+                              "session_id": _PARALLEL_SESSION}}}
+    headers = ["Content-Type: application/json",
+               "Accept: application/json, text/event-stream"]
+    api_key = os.environ.get("XKIT_PARALLEL_API_KEY", "")
+    if api_key:
+        headers.append(f"Authorization: Bearer {api_key}")
+    limited = False
+    for attempt in range(3 if _tor_route(_ddg_tor_addr()) else 1):
+        code, body = _tor_curl_post(_PARALLEL_MCP_URL, payload, headers,
+                                    timeout=25)
+        if code == 429:
+            limited = True
+            continue
+        if code != 200:
+            print(f"[xkit] parallel: attempt {attempt + 1} http={code}",
+                  file=sys.stderr)
+            continue
+        text = ""
+        for line in body.splitlines():
+            chunk = line[5:].strip() if line.startswith("data:") else line.strip()
+            if not chunk.startswith("{"):
+                continue
+            try:
+                d = json.loads(chunk)
+            except Exception:
+                continue
+            for c in (d.get("result") or {}).get("content") or []:
+                if c.get("type") == "text":
+                    text += c.get("text", "")
+        if "rate limit" in text.lower():
+            limited = True
+            continue
+        try:
+            results = json.loads(text).get("results") or []
+        except Exception:
+            print("[xkit] parallel: unparseable result, leg skipped",
+                  file=sys.stderr)
+            return [], "fail"
+        posts = []
+        for r in results:
+            if not isinstance(r, dict):
+                continue
+            ex = r.get("excerpts") or []
+            snip = " ".join(str(x) for x in ex) if isinstance(ex, list) else str(ex)
+            post = _index_url_post(r.get("url", ""), r.get("title", ""),
+                                   snip[:600], r.get("publish_date", ""),
+                                   "parallel")
+            if post:
+                posts.append(post)
+            if len(posts) >= min(count * 2, 20):
+                break
+        if posts:
+            return posts, "ok"
+        return [], ("nostatus" if results else "empty")
+    if limited:
+        print("[xkit] parallel: rate limited, leg skipped", file=sys.stderr)
+        return [], "429"
+    print("[xkit] parallel: fetch failed, leg skipped", file=sys.stderr)
+    return [], "fail"
+
+
+
+
 # ---------------- Keenable leg (optional, opt-in) ----------------
 # Keenable's search API has a keyless endpoint (POST
 # https://api.keenable.ai/v1/search/public, rate-limited per egress IP,
@@ -3979,6 +4070,13 @@ def cmd_search(args):
         yu["posts"], yu["status"] = search_you(args.query, args.count)
         yu_done.set()
 
+    pl = {}
+    pl_done = threading.Event()
+
+    def _pl_leg():
+        pl["posts"], pl["status"] = search_parallel(args.query, args.count)
+        pl_done.set()
+
     kn = {}
     kn_done = threading.Event()
     kn_on = _keenable_enabled()
@@ -4014,7 +4112,8 @@ def cmd_search(args):
 
     # The optional Keenable / AI/ML API legs only join the wait set when
     # enabled, so default runs keep exactly the same timing as before.
-    index_events = [sx_done, ex_done, dd_done, sp_done, tv_done, yu_done]
+    index_events = [sx_done, ex_done, dd_done, sp_done, tv_done, yu_done,
+                    pl_done]
     if kn_on:
         index_events.append(kn_done)
         threading.Thread(target=_kn_leg, daemon=True).start()
@@ -4029,6 +4128,7 @@ def cmd_search(args):
     threading.Thread(target=_sp_leg, daemon=True).start()
     threading.Thread(target=_tv_leg, daemon=True).start()
     threading.Thread(target=_yu_leg, daemon=True).start()
+    threading.Thread(target=_pl_leg, daemon=True).start()
     threading.Thread(target=_fx_leg, daemon=True).start()
     index_ready_at = None
     early_at = None
@@ -4048,7 +4148,7 @@ def cmd_search(args):
         index_done = sum(e.is_set() for e in index_events)
         if index_done >= 3:
             ids = set()
-            for leg in (nt, sx, dd, sp, tv, yu, kn, am, ex, fx):
+            for leg in (nt, sx, dd, sp, tv, yu, pl, kn, am, ex, fx):
                 for p in leg.get("posts") or []:
                     if p.get("id"):
                         ids.add(p["id"])
@@ -4096,6 +4196,13 @@ def cmd_search(args):
         leg_notes.append(f"{_leg_label('you', _ddg_tor_addr())}({yu['status']})")
     elif not yu_done.is_set():
         leg_notes.append(f"{_leg_label('you', _ddg_tor_addr())}(timeout)")
+    if pl.get("posts"):
+        buckets.append(pl["posts"])
+        leg_notes.append(f"{_leg_label('parallel', _ddg_tor_addr())}={len(pl['posts'])}")
+    elif pl.get("status") in ("429", "nostatus", "fail", "empty"):
+        leg_notes.append(f"{_leg_label('parallel', _ddg_tor_addr())}({pl['status']})")
+    elif not pl_done.is_set():
+        leg_notes.append(f"{_leg_label('parallel', _ddg_tor_addr())}(timeout)")
     if kn.get("posts"):
         buckets.append(kn["posts"])
         leg_notes.append(f"{_leg_label('keenable', _ddg_tor_addr())}={len(kn['posts'])}")
@@ -4776,6 +4883,13 @@ def cmd_status(args):
         posts, st = search_you("bitcoin", 3)
         return bool(posts), f"{len(posts)} x.com results keyless via Tor" if posts else f"leg status={st}"
     probe("you-search", you_probe)
+    def parallel_probe():
+        if os.environ.get("XKIT_PARALLEL", "1") == "0":
+            return False, "disabled (XKIT_PARALLEL=0)"
+        posts, st = search_parallel("AI agents", 3)
+        return bool(posts), (f"{len(posts)} x.com results keyless via Tor"
+                             if posts else f"leg status={st}")
+    probe("parallel-search", parallel_probe)
     if _keenable_enabled():
         def keenable_probe():
             posts, st = search_keenable("AI agents", 3)
