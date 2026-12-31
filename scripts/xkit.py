@@ -38,7 +38,8 @@ Four capabilities, each with a fixed primary channel + fallback chain:
             each run snapshots to a state file and prints rank deltas.
             (FxEmbed /2/trends returned empty boards for 3+ days,
             dropped 2026-12-14.)
-  hot       Chinese-platform hot lists via the public newsnow API
+  hot       Chinese-platform hot lists, multi-source fallback
+            (60s mirror -> newsnow -> 60s origin; XKIT_HOT_MULTISOURCE=0 = newsnow only)
             (weibo/zhihu/bilibili-hot-search/douyin/toutiao/baidu)
   watch     keyword velocity: measure post volume + engagement per
             keyword through the free search chain, compare against a
@@ -4437,6 +4438,28 @@ def _search_early_return(unique, count, index_done, elapsed,
     return False
 
 
+def _weir_note(out, err):
+    """Why the Weir leg is unavailable, from its CLI output.
+
+    The CLI reports the upstream HTTP status in its JSON
+    ("http": NNN); 402 (credits exhausted) and 429 (rate
+    limited) used to fall through to a raw tail dump that
+    read like an empty result. Label them. Rollback:
+    XKIT_WEIR_STATUS_LABELS=0 restores the old note.
+    """
+    if os.environ.get("XKIT_WEIR_STATUS_LABELS", "1") != "0":
+        m = re.search(r'"http":\s*(\d{3})', out or "")
+        if m and m.group(1) != "200":
+            code = m.group(1)
+            if code == "402":
+                return "http 402 (quota exhausted)"
+            if code == "429":
+                return "http 429 (rate limited)"
+            return f"http {code}"
+    return "quota_exceeded" if "quota_exceeded" in (out + err) \
+        else (err or out).strip()[-160:]
+
+
 def cmd_search(args):
     t0 = time.time()
     as_json = getattr(args, "json", False)
@@ -4816,7 +4839,7 @@ def cmd_search(args):
         if rc == 0 and '"http": 200' in out:
             text_fallback("weir-x_search(spends Weir credits)", out)
             return
-        note = "quota_exceeded" if "quota_exceeded" in (out + err) else (err or out).strip()[-160:]
+        note = _weir_note(out, err)
         print(f"[xkit] weir unavailable: {note}", file=sys.stderr)
     print("[xkit] all scripted search channels down; fallback: web search with a site:x.com query")
     print(f"[xkit] channel=none elapsed={time.time()-t0:.1f}s")
@@ -5095,32 +5118,136 @@ def cmd_trends(args):
     print(f"[xkit] channel={source} state={_state_path(args)}")
 
 
+def _hot_parse(d, count, kind):
+    """Parse one hot-list source payload; raise on top-level drift.
+
+    kind "60s": {data:[{title,hot_value(_desc),link}]};
+    kind "newsnow": {items:[{title,url|mobileUrl}]}, no heat.
+    Item-level isolation: one shape-drifted entry (non-dict,
+    container/bool title) is skipped, a numeric title is kept
+    as text, a non-str link drops to "", and valid entries
+    fill up to count (no slice-then-filter slot waste).
+    Returns (shown, total) with shown as (title, hot, url).
+    """
+    if not isinstance(d, dict):
+        raise ValueError("hot payload not a dict")
+    key = "data" if kind == "60s" else "items"
+    if key not in d:
+        raise ValueError(f"hot payload missing {key}")
+    items = d.get(key)
+    if items is None:
+        items = []
+    if not isinstance(items, (list, tuple)):
+        raise ValueError("hot items not a list")
+    shown = []
+    for it in items:
+        if len(shown) >= count:
+            break
+        if not isinstance(it, dict):
+            continue
+        raw = it.get("title")
+        if isinstance(raw, str):
+            title = _clean(raw).strip()[:160]
+        elif isinstance(raw, (int, float)) \
+                and not isinstance(raw, bool) \
+                and raw == raw and abs(raw) != float("inf"):
+            title = str(raw)
+        else:
+            continue
+        if not title:
+            continue
+        hot = ""
+        if kind == "60s":
+            for k in ("hot_value_desc", "hot_value"):
+                v = it.get(k)
+                if isinstance(v, str) and v:
+                    hot = _clean(v).strip()
+                    break
+                if isinstance(v, (int, float)) and v \
+                        and not isinstance(v, bool) \
+                        and v == v and abs(v) != float("inf"):
+                    hot = str(v)
+                    break
+        link = it.get("link") if kind == "60s" else \
+            (it.get("url") or it.get("mobileUrl"))
+        shown.append((title, hot,
+                      _safe_url(link if isinstance(link, str) else "")))
+    return shown, len(items)
+
+
+def _hot_sources(platform):
+    """Ordered (name, url, kind) hot sources for a platform.
+
+    weibo/zhihu/douyin/toutiao: 60s mirror -> newsnow -> 60s
+    origin (last; it put up a bot wall in 2026-12, kept in
+    case the wall drops). Other platforms keep newsnow only.
+    """
+    newsnow = ("newsnow",
+               f"https://newsnow.busiyi.world/api/s?id={platform}",
+               "newsnow")
+    if platform not in ("weibo", "zhihu", "douyin", "toutiao"):
+        return [newsnow]
+    return [
+        ("60s-crystelf", f"https://60s.crystelf.top/v2/{platform}", "60s"),
+        newsnow,
+        ("60s-viki", f"https://60s.viki.moe/v2/{platform}", "60s"),
+    ]
+
+
 def cmd_hot(args):
     platform = (args.platform or "weibo").strip().lower()
     if platform not in HOT_PLATFORMS:
         print("[xkit] platform must be one of: " + ", ".join(sorted(HOT_PLATFORMS)))
         sys.exit(2)
     count = max(1, min(args.count, 50))
-    try:
-        d = http_json(f"https://newsnow.busiyi.world/api/s?id={platform}", timeout=30)
-    except Exception as e:
-        print(f"[xkit] hot failed: {str(e)[:160]}")
-        sys.exit(3)
-    items = d.get("items") or []
-    shown = []
-    for it in items[:count]:
-        if not isinstance(it, dict):
+    if os.environ.get("XKIT_HOT_MULTISOURCE", "1") == "0":
+        # Rollback: old single-source newsnow path verbatim.
+        try:
+            d = http_json(f"https://newsnow.busiyi.world/api/s?id={platform}", timeout=30)
+        except Exception as e:
+            print(f"[xkit] hot failed: {str(e)[:160]}")
+            sys.exit(3)
+        items = d.get("items") or []
+        shown = []
+        for it in items[:count]:
+            if not isinstance(it, dict):
+                continue
+            title = _clean(it.get("title") or "")[:160]
+            if title:
+                shown.append((title, _safe_url(it.get("url") or it.get("mobileUrl") or "")))
+        print(f"{HOT_PLATFORMS[platform]} via newsnow "
+              f"(showing {len(shown)} of {len(items)})")
+        for i, (title, url) in enumerate(shown, 1):
+            print(f"{i:>2}. {title}")
+            if url:
+                print(f"    {url}")
+        print("[xkit] channel=newsnow")
+        return
+    # Multi-source in order: a source that errors, returns
+    # non-JSON (bot wall), drifts shape, or yields no items
+    # falls through to the next; first non-empty source wins
+    # and the header/channel name it.
+    errors = []
+    for name, url, kind in _hot_sources(platform):
+        try:
+            shown, total = _hot_parse(http_json(url, timeout=15),
+                                      count, kind)
+        except Exception as e:
+            errors.append(f"{name}: {str(e)[:80]}")
             continue
-        title = _clean(it.get("title") or "")[:160]
-        if title:
-            shown.append((title, _safe_url(it.get("url") or it.get("mobileUrl") or "")))
-    print(f"{HOT_PLATFORMS[platform]} via newsnow "
-          f"(showing {len(shown)} of {len(items)})")
-    for i, (title, url) in enumerate(shown, 1):
-        print(f"{i:>2}. {title}")
-        if url:
-            print(f"    {url}")
-    print("[xkit] channel=newsnow")
+        if not shown:
+            errors.append(f"{name}: empty")
+            continue
+        print(f"{HOT_PLATFORMS[platform]} via {name} "
+              f"(showing {len(shown)} of {total})")
+        for i, (title, hot, url_) in enumerate(shown, 1):
+            print(f"{i:>2}. {title}" + (f"  [{hot}]" if hot else ""))
+            if url_:
+                print(f"    {url_}")
+        print(f"[xkit] channel={name}")
+        return
+    print("[xkit] hot failed: " + "; ".join(errors)[:300])
+    sys.exit(3)
 
 
 def _num(value):
