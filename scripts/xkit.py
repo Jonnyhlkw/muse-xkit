@@ -4236,6 +4236,59 @@ def _enrich_order(posts):
     return [post for _, post in sorted(enumerate(posts), key=key)]
 
 
+
+def _normalize_leg(leg):
+    """Normalize one search leg's result envelope at collection.
+
+    Leg posts were sanitized per item at the merge boundary, but
+    the envelope itself was trusted: a leg returning posts as a
+    dict/str/int/generator crashed the notes/early-return len()
+    and iteration (or silently miscounted), and a non-str status
+    (int 429) missed every status branch and was mislabeled
+    timeout. Normalize once when the leg thread finishes: posts
+    becomes a list (tuple/other iterables bounded-materialized
+    at 1000, dict/str/bytes/int become []), status/host/mode
+    become str. XKIT_LEG_ENVELOPE_GUARD=0 restores raw storage
+    (rollback).
+    """
+    if os.environ.get("XKIT_LEG_ENVELOPE_GUARD", "1") == "0":
+        return leg
+    if not isinstance(leg, dict):
+        return leg
+    posts = leg.get("posts")
+    if isinstance(posts, list):
+        pass
+    elif isinstance(posts, tuple):
+        leg["posts"] = list(posts)
+    elif posts is None or isinstance(posts, (dict, str, bytes, int, float, bool)):
+        leg["posts"] = []
+    else:
+        try:
+            import itertools
+            leg["posts"] = list(itertools.islice(iter(posts), 1000))
+        except Exception:
+            leg["posts"] = []
+    for f in ("status", "host", "mode"):
+        if f in leg and not isinstance(leg[f], str):
+            leg[f] = str(leg[f])
+    return leg
+
+
+def _search_input_ok(query, count):
+    """Reject blank query / non-positive count before any leg fires.
+
+    A blank query or count<=0 used to run every leg anyway --
+    including the Grok/Weir fallbacks that spend the user's own
+    pool/credits -- and count<=0 sliced merged results weirdly.
+    XKIT_SEARCH_INPUT_GUARD=0 restores the old fire-everything
+    behavior (rollback).
+    """
+    if os.environ.get("XKIT_SEARCH_INPUT_GUARD", "1") == "0":
+        return True
+    if not isinstance(query, str) or not query.strip():
+        return False
+    return isinstance(count, int) and not isinstance(count, bool) and count > 0
+
 def _sanitize_post(post):
     """Normalize one leg post at the merge boundary, or None.
 
@@ -4463,6 +4516,11 @@ def _weir_note(out, err):
 def cmd_search(args):
     t0 = time.time()
     as_json = getattr(args, "json", False)
+    if not _search_input_ok(getattr(args, "query", None),
+                            getattr(args, "count", None)):
+        print("[xkit] search: blank query or non-positive count; "
+              "no channels fired", file=sys.stderr)
+        sys.exit(2)
 
     def channel(name):
         print(f"[xkit] channel={name} elapsed={time.time()-t0:.1f}s",
@@ -4505,6 +4563,7 @@ def cmd_search(args):
         except Exception as e:
             leg_errors[name] = type(e).__name__
         finally:
+            _normalize_leg(leg_dicts.get(name, {}))
             done.set()
 
     def _err_note(name, label):
@@ -4610,6 +4669,9 @@ def cmd_search(args):
 
     # The optional Keenable / AI/ML API legs only join the wait set when
     # enabled, so default runs keep exactly the same timing as before.
+    leg_dicts = {"sx": sx, "nt": nt, "ex": ex, "dd": dd, "sp": sp,
+                 "tv": tv, "yu": yu, "pl": pl, "kn": kn, "am": am,
+                 "fx": fx}
     index_events = [sx_done, ex_done, dd_done, sp_done, tv_done, yu_done,
                     pl_done]
     if kn_on:
