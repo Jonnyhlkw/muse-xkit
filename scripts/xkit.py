@@ -3986,7 +3986,7 @@ def _enrich_stats(posts, budget=7.0, cap=30):
                if not (p.get("stats") or {})
                and "/status/" in (p.get("url") or "")
                and re.fullmatch(r"[A-Za-z0-9_]{1,15}", p.get("handle") or "")
-               and re.fullmatch(r"\d{5,25}", p.get("id") or "")][:cap]
+               and re.fullmatch(r"\d{5,25}", str(p.get("id") or ""))][:cap]
     if not targets:
         return 0
     import threading
@@ -4031,9 +4031,31 @@ def _enrich_stats(posts, budget=7.0, cap=30):
     return enriched
 
 
+def _comma_count(v):
+    """Strict thousands grouping ("83,679") -> plain digits, else v.
+
+    Nitter legs pass comma-grouped counts verbatim (the display
+    _COUNT_RE deliberately preserves them), but the numeric parse
+    fullmatch-failed and scored them 0 -- exactly the >999-like
+    posts heat ordering exists to surface, and a non-empty stats
+    dict blocks _enrich_stats from repairing them. Malformed
+    commas ("1,23") stay unparseable. XKIT_HEAT_COMMA_COUNTS=0
+    restores the old behaviour.
+    """
+    if os.environ.get("XKIT_HEAT_COMMA_COUNTS", "1") == "0":
+        return v
+    m = re.fullmatch(r"(\d{1,3}(?:,\d{3})+(?:\.\d+)?)([KMB]?)", v, re.I)
+    if m:
+        return m.group(1).replace(",", "") + m.group(2)
+    return v
+
+
 def _likes_num(post):
     """Numeric likes from a stats dict (plain or 1.2K/3.4M forms)."""
-    v = str((post.get("stats") or {}).get("likes") or "").strip()
+    stats = post.get("stats")
+    v = str((stats if isinstance(stats, dict) else {}).get("likes")
+            or "").strip()
+    v = _comma_count(v)
     m = re.fullmatch(r"(\d+(?:\.\d+)?)([KMB]?)", v, re.I)
     if not m:
         return 0
@@ -4044,9 +4066,10 @@ def _likes_num(post):
 def _post_ts(post):
     """Best-effort post timestamp (epoch) or None."""
     ts = post.get("_ts")
-    if isinstance(ts, (int, float)):
+    if isinstance(ts, (int, float)) and not isinstance(ts, bool):
         return float(ts)
-    date = (post.get("date") or "").strip()
+    date = post.get("date")
+    date = date.strip() if isinstance(date, str) else ""
     if not date:
         return None
     for fmt in ("%b %d, %Y \u00b7 %I:%M %p UTC", "%Y-%m-%dT%H:%M:%S.%fZ",
@@ -4071,21 +4094,40 @@ def _heat_ts(post, now):
     carrying its own millisecond timestamp, so recover it from
     id/url before loose date parsing.
     XKIT_HEAT_TS_FALLBACK=0 restores _post_ts-only.
+
+    Sanity gate: the snowflake path always had an accept window,
+    but the _post_ts and loose-date paths returned whatever
+    parsed -- a future publishedDate (wrong year, scheduled/event
+    page) made an old post permanently "fresh tier" (now-ts<=72h
+    always true), topping heat over real fresh posts and taking
+    the first enrichment slot; NaN/inf _ts slipped through the
+    same way. Every path must now land in [snowflake epoch,
+    now+1d]; an implausible value falls through to the next path
+    (snowflake recovers the true time) and finally to None.
+    XKIT_HEAT_TS_SANE=0 restores trust-anything.
     """
+    sane = os.environ.get("XKIT_HEAT_TS_SANE", "1") != "0"
+
+    def plausible(ts):
+        return (ts is not None and (not sane or
+                _SNOWFLAKE_EPOCH_MS / 1000.0 <= ts <= now + 86400))
+
     ts = _post_ts(post)
-    if ts is not None:
+    if plausible(ts):
         return ts
     if os.environ.get("XKIT_HEAT_TS_FALLBACK", "1") == "0":
         return None
     sid = str(post.get("id") or "")
     if not sid.isdigit():
-        m = TWEET_URL_RE.search(post.get("url") or "")
+        url = post.get("url")
+        m = TWEET_URL_RE.search(url if isinstance(url, str) else "")
         sid = m.group(2) if m else ""
     if sid.isdigit():
         ts = ((int(sid) >> 22) + _SNOWFLAKE_EPOCH_MS) / 1000.0
-        if _SNOWFLAKE_EPOCH_MS / 1000.0 <= ts <= now + 86400:
+        if plausible(ts):
             return ts
-    date = (post.get("date") or "").strip()
+    date = post.get("date")
+    date = date.strip() if isinstance(date, str) else ""
     if date:
         import datetime
         import email.utils
@@ -4094,7 +4136,9 @@ def _heat_ts(post, now):
                 date.replace("Z", "+00:00"))
             if dt.tzinfo is None:
                 dt = dt.replace(tzinfo=datetime.timezone.utc)
-            return dt.timestamp()
+            ts = dt.timestamp()
+            if plausible(ts):
+                return ts
         except Exception:
             pass
         try:
@@ -4102,7 +4146,9 @@ def _heat_ts(post, now):
             if dt is not None:
                 if dt.tzinfo is None:
                     dt = dt.replace(tzinfo=datetime.timezone.utc)
-                return dt.timestamp()
+                ts = dt.timestamp()
+                if plausible(ts):
+                    return ts
         except Exception:
             pass
     return None
@@ -4119,12 +4165,15 @@ def _merge_key(post):
     url itself; else "" (unprovable duplicate -- caller keeps
     all). XKIT_MERGE_DEDUP_NORM=0 restores the raw id key.
     """
+    if not isinstance(post, dict):
+        return ""
     if os.environ.get("XKIT_MERGE_DEDUP_NORM", "1") == "0":
         return post.get("id")
     pid = str(post.get("id") or "")
     if pid:
         return pid
-    url = post.get("url") or ""
+    url = post.get("url")
+    url = url if isinstance(url, str) else ""
     m = TWEET_URL_RE.search(url)
     if m:
         return m.group(2)
@@ -4134,18 +4183,135 @@ def _merge_key(post):
 def _zh_heat_order(posts):
     """Order Chinese merges: last-72h tier first, likes desc within.
 
-    Stable for ties and for posts without stats/timestamps (they keep
-    their merge order at the tail of their tier). Reorders only;
-    never drops a post.
+    Ties break newest-first: likes-0 posts are common (enrichment
+    failed / no stats), and with a (tier, -likes) key their order
+    was pure bucket order -- a 1h-old stat-less post ranked below
+    a 70h-old one just because its leg merged later. Same likes,
+    fresher first; no-timestamp posts last within their tie group;
+    a timestamp more than 5 min in the future (snowflake fallback
+    tolerates +1d) is bogus/skewed, so it ties as no-timestamp
+    instead of topping its group. Reorders only; never drops a
+    post. XKIT_HEAT_RECENCY_TIEBREAK=0 restores bucket-order ties.
     """
     now = time.time()
+    tiebreak = os.environ.get("XKIT_HEAT_RECENCY_TIEBREAK", "1") != "0"
 
-    def key(p):
+    def key(item):
+        idx, p = item
         ts = _heat_ts(p, now)
         tier = 0 if (ts is not None and now - ts <= 72 * 3600) else 1
-        return (tier, -_likes_num(p))
+        if not tiebreak:
+            return (tier, -_likes_num(p), idx)
+        usable = ts is not None and ts <= now + 300
+        return (tier, -_likes_num(p), 0 if usable else 1,
+                -min(ts, now) if usable else 0, idx)
 
-    return sorted(posts, key=key)
+    return [p for _, p in sorted(enumerate(posts), key=key)]
+
+
+def _enrich_order(posts):
+    """Order posts for stats enrichment: fresh tier first.
+
+    _enrich_stats takes the first `cap` stat-less posts in list
+    order, and merged order is bucket order -- fresh posts from
+    late legs fell past the cap whenever early legs filled it
+    with old stat-less posts, so they kept likes 0 and sank to
+    the bottom of the 72h tier. Enrichment budget should serve
+    the tier that displays first: sort a same-reference copy by
+    (fresh tier, newest first, no-timestamp last in tier, stable)
+    and hand that to _enrich_stats; merged order itself is
+    untouched. XKIT_ENRICH_FRESH_FIRST=0 restores bucket order.
+    """
+    if os.environ.get("XKIT_ENRICH_FRESH_FIRST", "1") == "0":
+        return list(posts)
+    now = time.time()
+
+    def key(item):
+        idx, post = item
+        ts = _heat_ts(post, now)
+        tier = 0 if (ts is not None and now - ts <= 72 * 3600) else 1
+        return (tier, 0 if ts is not None else 1, -(ts or 0), idx)
+
+    return [post for _, post in sorted(enumerate(posts), key=key)]
+
+
+def _sanitize_post(post):
+    """Normalize one leg post at the merge boundary, or None.
+
+    Legs feed the merge raw, so one shape-drifted post from any
+    of them crashed the whole search -- _merge_key on a non-str
+    url or a non-dict post, _heat_ts on an int date, _likes_num
+    on a str stats, dup-fill len() on an int date. Sanitize once
+    at the choke point instead of per leg: non-dict posts drop,
+    handle/text/date/url non-str blank, stats non-dict becomes
+    {}, id keeps only str/int. Well-formed posts return as the
+    same dict, untouched. XKIT_MERGE_SANITIZE=0 restores the
+    raw merge (rollback).
+    """
+    if os.environ.get("XKIT_MERGE_SANITIZE", "1") == "0":
+        return post
+    if not isinstance(post, dict):
+        return None
+    for f in ("handle", "text", "date", "url"):
+        if not isinstance(post.get(f), str):
+            post[f] = ""
+    if not isinstance(post.get("stats"), dict):
+        post["stats"] = {}
+    pid = post.get("id")
+    if not isinstance(pid, (str, int)) or isinstance(pid, bool):
+        post["id"] = ""
+    if not post["id"] and not post["url"] and not post["text"]:
+        return None
+    return post
+
+
+def _merge_dup_fields(cur, p):
+    """Fill a merged post from a later duplicate copy.
+
+    The old inline merge only filled wholly-empty fields and
+    took stats as an all-or-nothing package. Partial data
+    therefore never healed: an fxsearch stats dict missing
+    views/bookmarks (keys follow the status payload) or a
+    nitter "0" default for a missing icon blocked both this
+    fill and _enrich_stats (non-empty stats are skipped), so
+    the fuller copy in a later bucket was discarded. Index
+    legs also truncate date to YYYY-MM-DD, a "?" handle
+    placeholder is truthy, and _ts was never filled. Now:
+    stats fill per key (missing/empty/"0" yields to a positive
+    value, existing positives keep first-bucket priority),
+    a date-only value upgrades to a fuller date, "?" handle
+    yields to a real one, numeric _ts fills. Text stays
+    fill-if-empty only: index snippets pad title+snippet and
+    can out-length the full text, so longer is not truer here.
+    XKIT_MERGE_DUP_FILL=0 restores the old fill (rollback).
+    """
+    for f in ("text", "date", "handle", "url"):
+        if p.get(f) and not cur.get(f):
+            cur[f] = p[f]
+    if os.environ.get("XKIT_MERGE_DUP_FILL", "1") == "0":
+        if p.get("stats") and not cur.get("stats"):
+            cur["stats"] = p["stats"]
+        return
+    if cur.get("handle") == "?" and p.get("handle") not in (None, "", "?"):
+        cur["handle"] = p["handle"]
+    cur_date, dup_date = cur.get("date") or "", p.get("date") or ""
+    if len(cur_date) == 10 and len(dup_date) > 10:
+        cur["date"] = dup_date
+    if not isinstance(cur.get("_ts"), (int, float)) \
+            and isinstance(p.get("_ts"), (int, float)):
+        cur["_ts"] = p["_ts"]
+    dup_stats = p.get("stats")
+    if isinstance(dup_stats, dict) and dup_stats:
+        cur_stats = cur.get("stats")
+        if not isinstance(cur_stats, dict) or not cur_stats:
+            cur["stats"] = dict(dup_stats)
+        else:
+            for k, v in dup_stats.items():
+                cv = cur_stats.get(k)
+                if cv is None or str(cv).strip() == "" or (
+                        str(cv).strip() == "0"
+                        and str(v).strip() not in ("", "0")):
+                    cur_stats[k] = v
 
 
 def _print_search_json(query, posts, via, fallback_text=None):
@@ -4172,6 +4338,59 @@ def _fx_search_post(status):
         "stats": {k: _count(status[k]) for k in
                   ("likes", "reposts", "replies", "bookmarks", "views") if k in status},
     }
+
+
+def _fx_search_items(res):
+    """Map FxEmbed search results to (status, post) pairs, guarded.
+
+    Per-item isolation: one shape-drifted status used to sink the
+    whole leg -- author as a string or a non-str screen_name
+    makes _fx_search_post raise (re.fullmatch on an int), and
+    the leg-level try then discarded every good post in the
+    batch as "fail". Non-str text/created_at did not raise here
+    but crashed the whole search later (_heat_ts date.strip,
+    dup-fill len). Sanitize a shallow copy first so salvageable
+    posts (valid id) survive with blanked fields, then map
+    under a per-item try as backstop; posts without a usable
+    id drop. XKIT_FXSEARCH_ITEM_GUARD=0 restores the old
+    unguarded mapping (rollback).
+    """
+    guard = os.environ.get("XKIT_FXSEARCH_ITEM_GUARD", "1") != "0"
+    items = []
+    for it in res if isinstance(res, list) else []:
+        if not isinstance(it, dict):
+            continue
+        status = it.get("status") or it
+        if guard:
+            if not isinstance(status, dict):
+                continue
+            status = dict(status)
+            author = status.get("author")
+            if not isinstance(author, dict):
+                author = {}
+            elif not isinstance(author.get("screen_name"), str):
+                author = dict(author, screen_name="")
+            status["author"] = author
+            for f in ("text", "created_at"):
+                if not isinstance(status.get(f), str):
+                    status[f] = ""
+            try:
+                post = _fx_search_post(status)
+            except Exception:
+                continue
+            if not isinstance(post, dict):
+                continue
+            for f in ("handle", "text", "date", "url"):
+                if not isinstance(post.get(f), str):
+                    post[f] = ""
+            if not isinstance(post.get("stats"), dict):
+                post["stats"] = {}
+            if str(post.get("id") or "") in ("", "?"):
+                continue
+        else:
+            post = _fx_search_post(status)
+        items.append((status, post))
+    return items
 
 
 def _print_search_posts(query, posts, via, as_json=False):
@@ -4360,7 +4579,7 @@ def cmd_search(args):
         try:
             d = http_json(f"{FX2}/search?{urllib.parse.urlencode({'q': args.query, 'count': args.count})}", timeout=15)
             res = d.get("results") or []
-            fx["posts"] = [_fx_search_post(it.get("status") or it) for it in res]
+            fx["posts"] = [post for _, post in _fx_search_items(res)]
             fx["status"] = "ok" if fx["posts"] else "empty"
         except Exception:
             fx["posts"], fx["status"] = [], "fail"
@@ -4500,24 +4719,25 @@ def cmd_search(args):
     norm_on = os.environ.get("XKIT_MERGE_DEDUP_NORM", "1") != "0"
     for bucket in buckets:
         for p in bucket:
+            p = _sanitize_post(p)
+            if p is None:
+                continue
             pid = _merge_key(p)
             cur = seen_ids.get(pid) if (pid or not norm_on) else None
             if cur is not None:
-                # #17 dedup field merge (2026-12-30): a later bucket may
-                # carry text/stats/date the first copy lacks; fill gaps
-                # instead of dropping the richer duplicate whole.
-                for f in ("text", "date", "handle", "url"):
-                    if p.get(f) and not cur.get(f):
-                        cur[f] = p[f]
-                if p.get("stats") and not cur.get("stats"):
-                    cur["stats"] = p["stats"]
+                # Dedup field merge: a later bucket may carry
+                # text/stats/date the first copy lacks; fill gaps
+                # (per-key for stats) instead of dropping the
+                # richer duplicate whole.
+                _merge_dup_fields(cur, p)
                 continue
             if pid or not norm_on:
                 seen_ids[pid] = p
             merged.append(p)
     merged = merged[:args.count * 3 + 10]
     if merged:
-        enriched = _enrich_stats(merged, budget=3.0 if early_at is not None else 7.0)
+        enriched = _enrich_stats(_enrich_order(merged),
+                                 budget=3.0 if early_at is not None else 7.0)
         if enriched:
             leg_notes.append(f"fxstats={enriched}")
         if detect_lang(args.query) == "zh":
@@ -4535,14 +4755,15 @@ def cmd_search(args):
     try:
         d = http_json(f"{FX2}/search?{urllib.parse.urlencode({'q': args.query, 'count': args.count})}")
         res = d.get("results") or []
-        if res:
-            shown = [it.get("status") or it for it in res[:args.count]]
+        fx_items = _fx_search_items(res)
+        if fx_items:
+            shown = fx_items[:args.count]
             if as_json:
-                _print_search_json(args.query, [_fx_search_post(s) for s in shown],
+                _print_search_json(args.query, [post for _, post in shown],
                                    "fxembed-search")
             else:
                 print(f"search '{_clean(args.query)}': {len(shown)} of {len(res)} results")
-                for status in shown:
+                for status, _post in shown:
                     print(status_line(status))
             channel("fxembed-search")
             return
@@ -4906,7 +5127,7 @@ def _num(value):
     """Engagement value (int or '1.2K' string) -> int, else 0."""
     if isinstance(value, int):
         return value
-    v = str(value or "").strip().replace(",", "")
+    v = _comma_count(str(value or "").strip())
     m = re.fullmatch(r"(\d+(?:\.\d+)?)([KMB]?)", v, re.I)
     if not m:
         return 0
