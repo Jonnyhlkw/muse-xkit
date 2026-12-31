@@ -2227,6 +2227,47 @@ def detect_lang(query):
 
 _NITTER_LAST_MODE = ""        # latest | top | decomposed | ""
 _NITTER_LAST_FULL_MATCH = False
+_NITTER_LEG_LOCK = _threading.Lock()
+
+
+def _nitter_leg(query, count, budget, state):
+    """Run search_nitter serialized, capturing (full, mode) per search.
+
+    search_nitter reports full-match/mode through module globals,
+    read after the leg returns to decide bucket placement. A
+    straggler leg from an earlier search in the same process
+    (early-return leaves daemon legs running; MCP hosts reuse
+    the process) could overwrite the globals in between and flip
+    full<->partial placement. Serialize the leg under a lock and
+    capture into per-search state inside it; the merge reads only
+    the capture. A leg that cannot get the lock within
+    XKIT_NITTER_LOCK_WAIT_S (default 10s) skips as busy instead
+    of queueing behind a straggler, and a queued leg whose
+    search already returned abandons without calling
+    search_nitter. XKIT_NITTER_STATE_ISOLATION=0 restores the
+    direct call (rollback).
+    """
+    if os.environ.get("XKIT_NITTER_STATE_ISOLATION", "1") == "0":
+        result = search_nitter(query, count, budget=budget)
+        state["full"] = bool(_NITTER_LAST_FULL_MATCH)
+        state["mode"] = _NITTER_LAST_MODE
+        return result
+    try:
+        wait = float(os.environ.get("XKIT_NITTER_LOCK_WAIT_S", "10"))
+    except ValueError:
+        wait = 10.0
+    if not _NITTER_LEG_LOCK.acquire(timeout=max(0.0, wait)):
+        state["busy"] = True
+        return [], "busy"
+    try:
+        if state["abandoned"].is_set():
+            return [], "abandoned"
+        result = search_nitter(query, count, budget=budget)
+        state["full"] = bool(_NITTER_LAST_FULL_MATCH)
+        state["mode"] = _NITTER_LAST_MODE
+        return result
+    finally:
+        _NITTER_LEG_LOCK.release()
 _BOT_MARKERS = ("anubis", "galadriel", "gandalf", "verifying you're not a bot",
                 "proof-of-work", "just a moment", "cf-challenge")
 
@@ -4289,6 +4330,44 @@ def _search_input_ok(query, count):
         return False
     return isinstance(count, int) and not isinstance(count, bool) and count > 0
 
+
+def _clamp_count(count, cap):
+    """Clamp an oversized search count to cap; return (count, note).
+
+    The input guard rejects non-positive counts but set no
+    ceiling: --count 10000 made the Nitter leg paginate to its
+    full budget, sent Weir --max / Grok "up to" verbatim, and
+    put every early-return threshold out of reach -- while the
+    index legs already self-cap at 20-30 results, so the huge
+    count bought no extra posts, only wait and quota. Search
+    caps at 100 (5x the default 20). The clamp is announced in
+    the leg notes, never silent. XKIT_COUNT_CAP=0 restores the
+    unbounded count (rollback).
+    """
+    if os.environ.get("XKIT_COUNT_CAP", "1") == "0":
+        return count, None
+    if isinstance(count, bool) or not isinstance(count, int) \
+            or count <= cap:
+        return count, None
+    return cap, f"count-clamped:{count}->{cap}"
+
+
+def _missing_leg_note(label, done, posts):
+    """Timeout note for a leg that never returned, or None.
+
+    Legs that raised are labeled error:<type> and legs that
+    returned empty carry their status, but a leg still running
+    at merge time (early-return / deadline) used to vanish from
+    the notes entirely -- indistinguishable from never having
+    fired, with a straggler possibly still spending quota.
+    XKIT_LEG_TIMEOUT_NOTES=0 restores the omission (rollback).
+    """
+    if posts or done:
+        return None
+    if os.environ.get("XKIT_LEG_TIMEOUT_NOTES", "1") == "0":
+        return None
+    return f"{label}(timeout)"
+
 def _sanitize_post(post):
     """Normalize one leg post at the merge boundary, or None.
 
@@ -4521,6 +4600,7 @@ def cmd_search(args):
         print("[xkit] search: blank query or non-positive count; "
               "no channels fired", file=sys.stderr)
         sys.exit(2)
+    args.count, clamp_note = _clamp_count(args.count, 100)
 
     def channel(name):
         print(f"[xkit] channel={name} elapsed={time.time()-t0:.1f}s",
@@ -4584,12 +4664,16 @@ def cmd_search(args):
 
     nt = {}
     nt_done = threading.Event()
+    nt_state = {"abandoned": threading.Event()}
 
     def _nt_leg():
-        nt["posts"], nt["host"] = search_nitter(
-            args.query, args.count, budget=45 if _searxng_base() else 75)
-        nt["mode"] = _NITTER_LAST_MODE
-        nt["full"] = _NITTER_LAST_FULL_MATCH
+        nt["posts"], nt["host"] = _nitter_leg(
+            args.query, args.count,
+            budget=45 if _searxng_base() else 75, state=nt_state)
+        nt["mode"] = nt_state.get("mode", "")
+        nt["full"] = nt_state.get("full", False)
+        if nt_state.get("busy"):
+            nt["status"] = "busy"
         nt_done.set()
 
     ex = {}
@@ -4719,19 +4803,28 @@ def cmd_search(args):
                 early_at = time.time() - t0
                 break
         time.sleep(0.25)
+    nt_state["abandoned"].set()
     buckets = []
-    leg_notes = []
+    leg_notes = [clamp_note] if clamp_note else []
     if nt.get("posts") and nt.get("full"):
         buckets.append(nt["posts"])
         leg_notes.append(f"nitter({nt['host']},{nt['mode']})={len(nt['posts'])}")
     elif _err_note("nt", "nitter"):
         leg_notes.append(_err_note("nt", "nitter"))
+    elif nt.get("status") == "busy":
+        leg_notes.append("nitter(busy)")
+    elif _missing_leg_note("nitter", nt_done.is_set(), nt.get("posts")):
+        leg_notes.append(_missing_leg_note(
+            "nitter", nt_done.is_set(), nt.get("posts")))
     if sx.get("posts"):
         buckets.append(sx["posts"])
         lang = _SEARXNG_LANG[detect_lang(args.query)]
         leg_notes.append(f"searxng(lang={lang})={len(sx['posts'])}")
     elif _err_note("sx", "searxng"):
         leg_notes.append(_err_note("sx", "searxng"))
+    elif _missing_leg_note("searxng", sx_done.is_set(), sx.get("posts")):
+        leg_notes.append(_missing_leg_note(
+            "searxng", sx_done.is_set(), sx.get("posts")))
     if dd.get("posts"):
         buckets.append(dd["posts"])
         leg_notes.append(f"{_leg_label('ddg', _ddg_tor_addr())}={len(dd['posts'])}")
@@ -4794,6 +4887,9 @@ def cmd_search(args):
         leg_notes.append(f"fxsearch={len(fx['posts'])}")
     elif _err_note("fx", "fxsearch"):
         leg_notes.append(_err_note("fx", "fxsearch"))
+    elif _missing_leg_note("fxsearch", fx_done.is_set(), fx.get("posts")):
+        leg_notes.append(_missing_leg_note(
+            "fxsearch", fx_done.is_set(), fx.get("posts")))
     if nt.get("posts") and not nt.get("full"):
         buckets.append(nt["posts"])
         leg_notes.append(f"nitter({nt['host']},decomposed partial-match)={len(nt['posts'])}")
