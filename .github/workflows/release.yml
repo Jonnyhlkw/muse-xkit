@@ -27,7 +27,9 @@ jobs:
             if gh release view "$tag" >/dev/null 2>&1; then
               echo "release $tag already exists, skip"
             else
-              gh release create "$tag" --title "muse-xkit $tag" --notes-file "$notes" --verify-tag
+              # No --verify-tag: gh creates the tag at HEAD when it does not exist yet,
+              # so dropping a notes file is enough to publish a release.
+              gh release create "$tag" --title "muse-xkit $tag" --notes-file "$notes"
               echo "created release $tag"
             fi
           done
