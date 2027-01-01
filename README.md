@@ -57,6 +57,18 @@ python3 scripts/xkit.py search-users "<关键词>" [--count 10]     # 搜账号
 | search-users 搜账号 | 四腿并行早返回：Nitter f=users（最多 6 实例并行短探活）+ DDG/SearXNG site:x.com 索引档案页 + FxEmbed 精确 handle，25s 预算，handle/名字/简介去重封顶 |
 | watch 涨速跟踪 | 复用免费搜索链测每词帖子量+互动量，与状态文件里的滚动基线（历史中位数）算倍数，判 new/RISING/steady/falling；状态默认 `~/.xkit_state.json`（`--state` 或 `XKIT_STATE` 可改），挂定时任务即持续跟踪 |
 
+## Permissions / network access（权限与网络访问声明）
+
+xkit 是本地运行的 Python 标准库脚本（+ 零依赖 MCP server），不装守护进程、不开监听端口、不需要 X 账号 cookie 或 X API Key。下面是它实际用到的权限面，逐项对应代码，没有声明之外的访问：
+
+| 权限 | 用途与边界 |
+|---|---|
+| Shell / 子进程执行 | 只以 argv 列表形式调用固定程序，**从不**用 `shell=True`、不拼接 shell 命令行：① `curl`——经 Tor SOCKS5 代理发 HTTPS 请求（DDG/Startpage/Tavily/You/Parallel 等腿需要按电路隔离或 PoW cookie jar，urllib 做不到）；所有 curl 调用带 `--globoff`、`--proto-redir` 协议白名单和 `--` 选项终止符，API Key 经 stdin 配置传入、不进 argv。② 可选的本机 `grok` CLI（装了且已登录才探测，search 免费腿全灭时兜底，耗用户自己的 Grok 订阅池）。③ 用户自己用环境变量指定的助手命令：`XKIT_WEIR_CMD`（Weir x-search）、`XKIT_SYNDICATION_CMD`（read 兜底）、`XKIT_SEARXNG_START_CMD`（本地 SearXNG 自启脚本，默认路径 `~/workspace/tools/searxng/start-searxng.sh`，`XKIT_SEARXNG_AUTOSTART=0` 关）——不设这些变量就绝不执行。④ MCP server 以 `sys.executable -I scripts/xkit.py` 子进程调用本仓 CLI。 |
+| 网络（HTTPS） | 只读 GET/搜索 POST，目标按类别：FxEmbed（`api.fxtwitter.com`，读帖/评论/时间线/资料/搜索）；Nitter 公开实例（内置名单 + `status.d420.de` 健康数据 + `raw.githubusercontent.com` 上的 wiki 实例表自刷新，实例域名运行时动态确定、过 SSRF 公网主机守卫）；索引搜索腿（`html.duckduckgo.com`、`www.startpage.com`、`api.tavily.com`、`api.you.com`、`mcp.exa.ai`、`search.parallel.ai`，多经本机 Tor 出站）；趋势榜（`trends24.in`、`tweets24.com`、`getdaytrends.com`）；中文热榜（`60s.crystelf.top`、`newsnow.busiyi.world`、`60s.viki.moe`）；媒体下载仅限 X 媒体域名白名单（`pbs.twimg.com`、`video.twimg.com`、`abs.twimg.com`）。可选腿（默认关、设了才联网）：Keenable（`api.keenable.ai`）、AI/ML API（`tools.aimlapi.com`，按次付费）。发往这些服务的内容只有公开搜索词和公开帖子/账号标识，不含用户文件或凭据；敏感查询请用对应 `XKIT_*=0` 关腿。 |
+| 本地地址 / 非 HTTPS | 仅三类，都是用户本机自托管服务、默认或可选：本地 SearXNG `http://127.0.0.1:8888`（自动探测，`XKIT_SEARXNG_URL` 可改）；可选 RSSHub `http://127.0.0.1:1200`（`XKIT_RSSHUB_URL` 设了才用）；本机 Tor SOCKS5 `127.0.0.1:9050`（代理地址、非 HTTP 请求，`XKIT_TOR_PROXY` 可改、`XKIT_TOR_AUTOPROBE=0` 关探测）。除此之外所有出站请求都是 HTTPS；代码里的 SSRF 守卫拒绝把第三方返回的 URL 指向内网/回环地址。 |
+| 文件读写 | 状态文件 `~/.xkit_state.json`（trends/watch/hot 快照与已见清单，`--state`/`XKIT_STATE` 可改，原子写 mkstemp+fsync+0600、防符号链接）；`batch` 读用户给的链接清单文件；`media --download DIR` 把媒体写进用户指定目录（域名白名单、50MB/文件封顶、已存在跳过）；临时 cookie jar（Startpage PoW，mkstemp 后即弃）。不读浏览器 cookie、不读 SSH/云凭据、不写系统目录。 |
+| 环境变量 / 密钥 | 只读 `XKIT_*` 前缀变量（通道开关、代理地址、可选 Key）。可选 API Key（Exa/Tavily/Parallel/Keenable/AI-ML）只发往各自官方域名、经 stdin 传给 curl 不进进程参数；不设 Key 时对应腿走免 Key 模式或关闭。代码不收集、不上报任何遥测。 |
+
 ## Muse 安装
 
 muse-xkit 是给 Muse 用的技能包（Muse 实测可用），其他支持技能目录的 Agent 框架同样可按 SKILL.md 使用。脚本文件名为 `scripts/xkit.py`，命令名仍是 xkit。
