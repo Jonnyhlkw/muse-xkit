@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "muse-xkit"
-version = "3.5.0"
+version = "3.6.0"
 description = "Free, login-free X (Twitter) toolkit for Muse & AI agents: read, search, scrape, thread, media, trends — no account, no cookies, no API key."
 readme = "README.md"
 license = { text = "MIT" }

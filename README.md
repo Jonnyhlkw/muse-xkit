@@ -13,7 +13,7 @@ Sponsored by Proxy302 — residential proxies and cloud browsers for AI agents.
 
 **English summary:** xkit gives an AI agent free, read-only access to X (Twitter) without an X API key and without account cookies. Read posts, read comments, scrape timelines, search X, track X trending topics and keyword velocity, and pull Chinese-platform hot lists through one CLI; every capability sits on a fallback chain of public channels (FxEmbed, public Nitter instances, local SearXNG, Exa semantic index, RSSHub), so when one channel dies the next one takes over. A `status` command probes every channel at once. Python 3 standard library only — no dependencies.
 
-## 十五条命令（+ MCP 形态）
+## 十六条命令（+ MCP 形态）
 
 ```bash
 python3 scripts/xkit.py status                                  # 通道健康矩阵
@@ -22,7 +22,8 @@ python3 scripts/xkit.py comments <链接> [--count 20] [--pages 5] # 读评论�
 python3 scripts/xkit.py scrape <handle> [--count 20] [--json]   # 扒账号时间线
 python3 scripts/xkit.py search "<关键词>" [--count 10] [--json]  # 关键词搜索
 python3 scripts/xkit.py trends [--region japan] [--count 20]    # X 趋势榜（带排名涨跌）
-python3 scripts/xkit.py hot [weibo|zhihu|douyin|...]            # 中文平台热榜
+python3 scripts/xkit.py hot [weibo|zhihu|ithome|...] [--keyword 词] [--new-only]  # 中文平台热榜（15 平台，带排名涨跌）
+python3 scripts/xkit.py cn [--platforms ithome,sspai] [--keyword 词] [--pool-only]  # 热榜选题池 → 逐话题搜 X
 python3 scripts/xkit.py watch <关键词...> [--count 20]           # 关键词涨速跟踪
 python3 scripts/xkit.py user <handle>                            # 账号资料
 python3 scripts/xkit.py followers <handle> [--count 20]          # 粉丝列表
@@ -36,7 +37,7 @@ python3 scripts/xkit.py search-users "<关键词>" [--count 10]     # 搜账号
 也可以 `pip install .` 装成本机 `xkit` 命令（零依赖，pyproject 已备；PyPI 发布待账号）。
 
 每条命令末尾打印 `[xkit] channel=... elapsed=...`，告诉你这次实际走的哪条通道、花了多久。
-十五条命令全部支持 `--json`（v3.0）：stdout 只输出一个统一信封 JSON 对象（`schema_version`/`command`/`ok`/`channel`/`elapsed_seconds` + 数据；scrape/search 原有字段保留在顶层，其余命令数据在 `data` 里，含 text/lines 及 trends/hot 的 items、status 的 channels、media 的 media 等结构化字段），通道行写入 stderr；失败时 stdout 仍是可解析 JSON（`ok:false`+`error`），退出码不变。
+十六条命令全部支持 `--json`（v3.0）：stdout 只输出一个统一信封 JSON 对象（`schema_version`/`command`/`ok`/`channel`/`elapsed_seconds` + 数据；scrape/search/hot/cn 原有字段保留在顶层，其余命令数据在 `data` 里，含 text/lines 及 trends 的 items、status 的 channels、media 的 media 等结构化字段），通道行写入 stderr；失败时 stdout 仍是可解析 JSON（`ok:false`+`error`），退出码不变。
 
 ## 通道链（免费优先）
 
@@ -47,7 +48,8 @@ python3 scripts/xkit.py search-users "<关键词>" [--count 10]     # 搜账号
 | scrape 扒时间线 | FxEmbed statuses（with_replies=1，分页；响应截断时 salvage 已收到的完整条目+缩小页补拉恢复翻页且不信任 salvage 页的 cursor，瞬时 404/空页退避重试）+ profile media 时间线合并补回模块排序漏掉的本人媒体帖、按时间倒序输出（note 标注覆盖可能有洞，`XKIT_SCRAPE_MEDIA_MERGE=0` 关合并）→ 可选 RSSHub → Nitter 用户时间线（实例池有序尝试、宿主级失败降序，`XKIT_SCRAPE_NITTER=0` 关）→ 报错说清 |
 | search 搜索 | 七腿并行合并（v2.4，中文专项见下）：Nitter 公开实例（真 X 搜索）∥ 本地 SearXNG site:x.com ∥ DuckDuckGo html 直连 site:x.com（经 Tor）∥ Startpage 直连 site:x.com（经 Tor，Anubis PoW 本地解）∥ Tavily 免 Key 搜索 API（keyless 头）∥ You.com 免 Key MCP 搜索（/mcp/free）∥ Exa 托管 MCP 语义索引腿；按优先级桶 [Nitter 全词命中] > [SearXNG] > [DDG] > [Startpage] > [Tavily] > [You] > [Exa] > [Nitter 部分命中] 合并去重，上限 3*count+10 → FxEmbed search → 可选 Grok x_search → 可选 Weir → 网页搜索兜底。Nitter 腿带池子自刷新+健康探针+缓存+查询分解+分页；SearXNG 腿自动发现本地实例（可自启）、查询语言自动检测（中/英/日/韩/西实测全通）；DDG、Startpage、Tavily、You、Exa 五腿零配置可用（见下） |
 | trends 趋势榜 | trends24.in（全球 + `--region <slug>` 国家页，带发帖量）→ tweets24.com 全球榜备腿（新鲜度门 3 小时，量为 K 级约数；其国家页滞后数天不用）→ getdaytrends.com 备腿（trends24 失败/为空/条数不足时落，量为 K 级约数）；任一腿有数据就出数据，全空时逐腿报状态；区域腿全空时以全球榜兜底并标注；每次运行快照存入状态文件，输出 ▲/▼/NEW 与掉榜名单 |
-| hot 热榜 | 多源顺序回退：60s 镜像→newsnow→60s 源站（微博/知乎/抖音/头条带热度值；B站热搜/百度走 newsnow） |
+| hot 热榜 | 多源顺序回退：60s 镜像→newsnow→60s 源站（微博/知乎/抖音/头条带热度值；其余 11 平台走 newsnow：B站热搜/百度/澎湃/财联社/华尔街见闻/少数派/IT之家/V2EX/Hacker News/Product Hunt/掘金）；`--keyword` 标题筛选（抓满全榜再筛、显示真实名次）、`--new-only` 只看新增（已见清单存状态文件）、每次快照存历史并标 ▲/▼/—/NEW 与掉榜（`--no-snapshot` 关） |
+| cn 热度桥 | 热榜话题逐个搜 X（有界并行、按话题序打印、单话题失败隔离）；`--platforms a,b,c` 多平台并发抓榜合并去重出选题池（同题跨平台共振优先）、`--keyword` 初筛、`--pool-only` 只出池不搜 X；部分平台失败照常出池并明示、全失败才报错 |
 | user / followers / following | FxEmbed /2/profile/<h>（user 回退 v1 /<h>）；followers/following 分页取数，上游无数据时明确报错+回退提示，不假装能用 |
 | batch 批量读帖 | 复用 read 通道链有界并发读（默认并发 4，`--concurrency`/`XKIT_BATCH_CONCURRENCY` 可调、钳制 1..12，上限 100 条），结果按输入原序输出，单条失败隔离不中断，末尾汇总 ok/fail；`--concurrency 1` 回旧串行+`--delay` 间隔限速 |
 | thread 整串 | FxEmbed /2/conversation 的 thread 数组；从串中段进入时沿 replying_to 同作者父链上溯到串头；单帖诚实标注无串 |
@@ -82,6 +84,7 @@ python3 ~/workspace/custom-skills/muse-xkit/scripts/xkit.py status
 - **Nitter 池自刷新（v2.2）**：实例候选 = 内置表 ∪ status.d420.de 健康数据（预筛）∪ nitter wiki Public 表，两段式真探入池（GET / 过 bot 标记 + 真搜出结果才算可用），30 分钟至多刷一轮、连败两轮冷却 24h、拉取失败回退内置表。社区实例月月翻牌时池子自愈，不用改代码；`status` 的 nitter-pool 行报候选/可用数。`XKIT_NITTER_REFRESH=0` 关刷新，`XKIT_NITTER_HOSTS` 钉死名单。
 - **Tavily 免 Key 腿（v2.3，默认开）**：Tavily 搜索 API 带请求头 `X-Tavily-Access-Mode: keyless` 即可免注册免 Key 直调（共享体验通道、动态频控），`include_domains=["x.com"]` 出 status+article 页。经 Tor 随机电路出站，UA 用客户端标识（浏览器 UA 经 Tor 会被 WAF 判 403）；403/429/200 空 body 换电路重试 ≤3 次。泛词单查（如 bitcoin）只回账号主页链接时自动以「<词> latest」整形重试一次召回 status 页（2026-12-12 实测：bitcoin 20 条全主页 → bitcoin latest 20 条全 status）。索引腿里中文召回最强，补 Exa 的中文短板。2026-12-11 实测独有增量（对 v2.2 合并基线去重）：免费额度 +18 status+2 article、GTA VI +5、リメイク +10。`XKIT_TAVILY=0` 关闭，`XKIT_TAVILY_API_KEY` 可选切 keyed 调用（keyless 429 限流时 status 会明示）。
 - **You.com 免 Key 腿（v2.3，默认开）**：You.com 托管 MCP 的免 Key 端点 `https://api.you.com/mcp/free`，`you-search` 带内联 `site:x.com` 过滤出 status+article 页。经 Tor 随机电路出站；免费档按出口 IP 限流，换电路重试 ≤3 次、channel 行标注 `you(429)`。索引腿里新鲜度最好。2026-12-11 实测独有增量：免费额度 +25、GTA VI +10、リメイク +18。`XKIT_YOU=0` 关闭。
+- **v3.6.0（2027-01-01）**：入口守卫批 + hot 扩平台/筛选/快照 + 新增 `cn` 热度桥命令。守卫：count/pages/topics 等数值字段坏值（≤0/非整数）在发请求、写状态之前拒绝（`skipped(bad-<字段>)` exit 2），超大值钳上限并在 stderr 明示（comments 200/20、scrape/followers/following/thread/media 200、hot 100、cn topics 20/count 100、trends/watch/search-users 50）；帖子链接锚定 host 校验——notx.com、evil-twitter.com、redirect 套娃、29 位截断 id 不再被当 X 帖读错帖（镜像 fxtwitter/fixupx/vxtwitter 白名单保留）；handle 接受主页链接/@/首尾空格并归一，保留路径（home/search/i）不当 handle；watch 关键词去重（大小写/空格变体只测一次、不再双写基线）、丢弃与截断明示；batch `--delay` NaN/负数拒绝、超 10 钳制明示。各守卫带 `XKIT_*=0` 回滚开关。hot：平台 6→15（新增澎湃/财联社/华尔街见闻/少数派/IT之家/V2EX/Hacker News/Product Hunt/掘金，newsnow id 逐个实测验通、36氪/虎嗅回 500 未加；机制借鉴 TrendRadar，只借机制不抄代码），`--keyword` 可重复标题筛选、`--new-only` Diff 已见清单只出新增、快照历史（每平台最近 10 份）标 ▲/▼/—/NEW/掉榜，`--json` 原生 items 带 rank/prev_rank/delta/tag。cn：热榜话题逐个搜 X，`--platforms` 多平台合并去重选题池（归一标题/同链接合并、跨平台共振优先）、`--keyword` 初筛、`--pool-only` 只出池，话题有界并行（`XKIT_CN_CONCURRENCY` 默认 3）。status 新增 hot 三源探针（60s 镜像/newsnow/60s 源站，单源死亡不再看不见）。MCP 新增 `xkit_cn` 工具、共 16 工具，`xkit_hot` 支持 keywords/new_only。离线测试 244/244。
 - **v3.5.0（2027-01-01）**：Nitter 腿状态隔离+慢腿超时标注+count 上限。search_nitter 的 full-match/mode 原走模块全局、合并时才读，同进程里上一轮搜索的残留腿（early-return 后 daemon 腿还在跑，MCP 宿主复用进程）能覆写全局、把帖子翻进错桶；现在腿串行化、锁内把 full/mode 捕获进本次搜索状态，合并只读捕获值，等锁超 10s 跳腿标 `nitter(busy)`，排队腿在搜索已返回后放弃不真调（`XKIT_NITTER_STATE_ISOLATION=0` 回旧，`XKIT_NITTER_LOCK_WAIT_S` 可调等待）。合并时还没回的 nitter/searxng/fxsearch 腿标 `label(timeout)`，不再整条消失分不清没启用还是没跑完（`XKIT_LEG_TIMEOUT_NOTES=0` 回旧）。search count 钳 100 并在 notes 标注 `count-clamped:<原>->100`：超大 count 原让 Nitter 分页烧满预算、Weir/Grok 兜底原样吃大数，而索引腿早自钳 20–30 条，买不到更多结果只烧等待和额度（`XKIT_COUNT_CAP=0` 回旧）。离线测试 227/227。
 - **v3.4.0（2026-12-31）**：搜索腿结果信封归一+输入门。条目此前已逐帖消毒，但信封层被信任：任一腿把 posts 回成 dict/str/int/generator 会崩 notes/early-return 的计数与迭代（或假报计数），status 回 int 429 会漏过所有状态分支误标 timeout。现在腿线程收尾统一归一——posts 变 list（tuple/其他可迭代有界物化 1000、dict/str/int 置空、物化抛错置空不崩整次），status/host/mode 转 str（`XKIT_LEG_ENVELOPE_GUARD=0` 回旧）。输入门：空白 query 或 count≤0 直接报错退出、不再全腿点火——尤其不再白烧 Grok/Weir 兜底的自有额度（`XKIT_SEARCH_INPUT_GUARD=0` 回旧）。离线测试 216/216。
 - **v3.3.0（2026-12-31）**：`hot` 热榜多源回退+条目隔离。微博/知乎/抖音/头条改三源顺序尝试（60s 镜像 `60s.crystelf.top`→newsnow→60s 源站 `60s.viki.moe` 垫底，源站 2026-12 加了机器人墙、墙撤自动恢复），任一源报错/回非 JSON/形状漂移/空表自动落下一源，首个出条目的源胜出且表头与 channel 行标源名，60s 源带热度值显示；B站热搜/百度维持 newsnow 单源。条目级隔离：一条形状异常条目不再陪葬整表、数字标题保留、非字符串链接丢弃、有效条目凑满 count（不再先切后滤白占名额），顶层形状漂移仍如实报错落下一源。`XKIT_HOT_MULTISOURCE=0` 回旧单源 newsnow。Weir 兜底腿状态标注：CLI 回报的 HTTP 402（额度耗尽）/429（限流）明示，不再像查无结果（`XKIT_WEIR_STATUS_LABELS=0` 回旧）。离线测试 205/205。
@@ -107,7 +110,7 @@ python3 ~/workspace/custom-skills/muse-xkit/scripts/xkit.py status
 
 ## MCP 安装（Claude Code / Codex / Cursor）
 
-`mcp/server.py` 是零依赖 stdio MCP server（Python 标准库手写 JSON-RPC，不用 pip 装 mcp 包），把十五条命令包成 `xkit_read` / `xkit_search` / `xkit_user` 等 15 个 MCP 工具，内部子进程调用 `scripts/xkit.py`，安全口径与 CLI 一致（只读、untrusted 包裹、通道标注）。
+`mcp/server.py` 是零依赖 stdio MCP server（Python 标准库手写 JSON-RPC，不用 pip 装 mcp 包），把十六条命令包成 `xkit_read` / `xkit_search` / `xkit_user` 等 16 个 MCP 工具，内部子进程调用 `scripts/xkit.py`，安全口径与 CLI 一致（只读、untrusted 包裹、通道标注）。
 
 **Claude Code：**
 
@@ -140,7 +143,7 @@ args = ["/path/to/muse-xkit/mcp/server.py"]
 
 ### MCP 结构化输出
 
-全部十五个工具支持可选布尔参数 `json`（v3.0）。省略或传 `false` 时沿用文本输出。以下是两次 `tools/call` 的 `params` 示例。
+全部十六个工具支持可选布尔参数 `json`（v3.0）。省略或传 `false` 时沿用文本输出。以下是两次 `tools/call` 的 `params` 示例。
 
 ```json
 {"name":"xkit_scrape","arguments":{"handle":"NASA","count":5,"include_replies":true,"json":true}}
@@ -219,7 +222,7 @@ Grok 通道自动探测：本机装了 Grok CLI 且已登录时才启用，耗�
 
 ## 给 AI Agent 用
 
-本仓自带 `SKILL.md`（含 name + description frontmatter），克隆到 Muse 的 `~/workspace/custom-skills/muse-xkit` 即可被识别为技能（Muse 实测可用）；Agent 读 SKILL.md 后按路由规则调用十五条命令；MCP 客户端走 `mcp/server.py`（见上「MCP 安装」）。
+本仓自带 `SKILL.md`（含 name + description frontmatter），克隆到 Muse 的 `~/workspace/custom-skills/muse-xkit` 即可被识别为技能（Muse 实测可用）；Agent 读 SKILL.md 后按路由规则调用十六条命令；MCP 客户端走 `mcp/server.py`（见上「MCP 安装」）。
 
 ## 安全说明
 

@@ -18,7 +18,7 @@ import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 XKIT = os.path.join(ROOT, "scripts", "xkit.py")
-VERSION = "3.5.0"
+VERSION = "3.6.0"
 MAX_OUTPUT = 100_000  # chars returned to the client per tool call
 MAX_MESSAGE = 1_000_000  # max Content-Length frame accepted on stdin (bytes)
 OUTPUT_SCHEMA = {
@@ -50,6 +50,35 @@ def _clamp(value, lo, hi, default):
 
 def _str(value):
     return value if isinstance(value, str) else ""
+
+
+def _hot_argv(a):
+    argv = ["hot", "--count",
+            str(_clamp(a.get("count"), 1, 100, 20))]
+    for kw in (a.get("keywords") or []):
+        if isinstance(kw, str) and kw.strip():
+            argv += ["--keyword", kw.strip()]
+    if a.get("new_only"):
+        argv.append("--new-only")
+    if a.get("no_snapshot"):
+        argv.append("--no-snapshot")
+    return (argv + ["--", _str(a.get("platform")) or "weibo"], None)
+
+
+def _cn_argv(a):
+    argv = ["cn", "--topics",
+            str(_clamp(a.get("topics"), 1, 20, 5)),
+            "--count", str(_clamp(a.get("count"), 1, 100, 5))]
+    platforms = [x for x in (a.get("platforms") or [])
+                 if isinstance(x, str) and x.strip()]
+    if platforms:
+        argv += ["--platforms", ",".join(platforms)]
+    for kw in (a.get("keywords") or []):
+        if isinstance(kw, str) and kw.strip():
+            argv += ["--keyword", kw.strip()]
+    if a.get("pool_only"):
+        argv.append("--pool-only")
+    return (argv + ["--", _str(a.get("platform")) or "weibo"], None)
 
 
 def _watch_argv(a):
@@ -114,13 +143,28 @@ TOOLS = {
                       if _str(a.get("region")) else []), None), 180),
     "xkit_hot": (
         "Chinese-platform hot list (weibo/zhihu/bilibili-hot-search/"
-        "douyin/toutiao/baidu).",
+        "douyin/toutiao/baidu/thepaper/cls/wallstreetcn/sspai/ithome/"
+        "v2ex/hackernews/producthunt/juejin) with rank deltas vs the "
+        "previous snapshot; keywords filters titles, new_only diffs "
+        "the seen list.",
         {"platform": {"type": "string"},
-         "count": {"type": "integer", "description": "max items (default 20)"}},
-        [],
-        lambda a: (["hot",
-                    "--count", str(_clamp(a.get("count"), 1, 50, 20)),
-                    "--", _str(a.get("platform")) or "weibo"], None), 120),
+         "count": {"type": "integer", "description": "max items (default 20)"},
+         "keywords": {"type": "array", "items": {"type": "string"}},
+         "new_only": {"type": "boolean"},
+         "no_snapshot": {"type": "boolean"}},
+        [], _hot_argv, 120),
+    "xkit_cn": (
+        "Chinese heat bridge: hot-list topics searched on X per "
+        "topic. platforms merges several lists into a deduped "
+        "topic pool (cross-platform resonance first); pool_only "
+        "returns the pool without X searches.",
+        {"platform": {"type": "string"},
+         "platforms": {"type": "array", "items": {"type": "string"}},
+         "keywords": {"type": "array", "items": {"type": "string"}},
+         "topics": {"type": "integer", "description": "max topics (default 5)"},
+         "count": {"type": "integer", "description": "posts per topic (default 5)"},
+         "pool_only": {"type": "boolean"}},
+        [], _cn_argv, 900),
     "xkit_watch": (
         "Keyword velocity: post volume + engagement per keyword vs the "
         "rolling baseline (new/RISING/steady/falling).",

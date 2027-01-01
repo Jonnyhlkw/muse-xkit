@@ -64,7 +64,7 @@ class EnvelopeTests(unittest.TestCase):
         self.assertEqual([c["status"] for c in d["data"]["channels"]],["OK","DOWN"])
 class McpV30Tests(unittest.TestCase):
     def test_all_tools_json_and_output_schema(self):
-        tools=srv.tool_list(); self.assertEqual(len(tools),15)
+        tools=srv.tool_list(); self.assertEqual(len(tools),16)
         for t in tools:
             self.assertIn("json",t["inputSchema"]["properties"],t["name"])
             self.assertIn("outputSchema",t)

@@ -73,7 +73,7 @@ class McpProtocolTests(unittest.TestCase):
              "params": {"name": "xkit_search", "arguments": {}}},
         ])
         self.assertTrue(resps[0]["result"]["isError"])
-        self.assertIn("could not parse", resps[0]["result"]["content"][0]["text"])
+        self.assertIn("skipped(bad-url)", resps[0]["result"]["content"][0]["text"])
         self.assertTrue(resps[1]["result"]["isError"])
         self.assertTrue(resps[2]["result"]["isError"])  # missing query
 
