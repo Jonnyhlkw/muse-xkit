@@ -1,5 +1,8 @@
 # muse-xkit — free, login-free X toolkit for Muse & AI agents
 
+Sponsored by Proxy302 — residential proxies and cloud browsers for AI agents.
+<a href="https://proxy302.com/?ref=muse_xkit" rel="sponsored">https://proxy302.com/?ref=muse_xkit</a>
+
 ![GitHub stars](https://img.shields.io/github/stars/Jonnyhlkw/muse-xkit?style=flat&logo=github)
 ![GitHub forks](https://img.shields.io/github/forks/Jonnyhlkw/muse-xkit?style=flat&logo=github)
 ![License](https://img.shields.io/github/license/Jonnyhlkw/muse-xkit?style=flat)
