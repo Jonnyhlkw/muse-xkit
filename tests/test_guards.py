@@ -143,6 +143,22 @@ class ExtendedHardeningTest(unittest.TestCase):
                            "host.home.arpa"):
             self.assertEqual(x._valid_nitter_host(bad_nitter), "", bad_nitter)
 
+    def test_host_guard_rejects_private_ipv4_embedded_in_ipv6(self):
+        # Compatible, translated and NAT64 forms embed the real target in
+        # the last 32 bits; ipaddress calls the IPv6 form global even
+        # when the embedded address is loopback/LAN/metadata.
+        for host in ("[::127.0.0.1]", "[::10.0.0.5]",
+                     "[::169.254.169.254]", "[::ffff:0:127.0.0.1]",
+                     "[64:ff9b::7f00:1]", "[64:ff9b::a9fe:a9fe]",
+                     "[64:ff9b::a00:5]", "[64:ff9b:1::7f00:1]",
+                     "[fec0::1]"):
+            self.assertFalse(x._host_is_public(host), host)
+            self.assertEqual(x._safe_url(f"http://{host}/admin"), "", host)
+        # A public embedded address and ordinary public IPv6 stay allowed.
+        for host in ("[64:ff9b::808:808]", "[::808:808]",
+                     "[2606:4700:4700::1111]"):
+            self.assertTrue(x._host_is_public(host), host)
+
     def test_download_media_ignores_planted_part_symlink(self):
         class FakeResp:
             def __init__(self, data: bytes):
