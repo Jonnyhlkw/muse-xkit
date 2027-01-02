@@ -2164,8 +2164,9 @@ def _host_is_public(netloc):
 
     The Nitter/SearXNG/RSSHub host lists are third-party data; without this
     a hostile entry could point the fetcher at loopback or the LAN (blind
-    SSRF). Literal IPs (including IPv4-mapped IPv6, CGNAT 100.64.0.0/10, and
-    non-canonical octal/hex/shortened IPv4 forms accepted by inet_aton/curl),
+    SSRF). Literal IPs (including IPv6 forms that embed an IPv4 address, CGNAT
+    100.64.0.0/10, and non-canonical octal/hex/shortened IPv4 forms
+    accepted by inet_aton/curl),
     IPv6 zone IDs, dotless names and *.local/*.lan/*.internal are refused;
     public hostnames are allowed (no DNS pinning check here).
     """
@@ -2181,10 +2182,30 @@ def _host_is_public(netloc):
         return False
     try:
         ip = ipaddress.ip_address(host)
-        ip = getattr(ip, "ipv4_mapped", None) or ip
-        return bool(ip.is_global)
     except ValueError:
-        pass
+        ip = None
+    if ip is not None:
+        if isinstance(ip, ipaddress.IPv6Address):
+            embedded = ip.ipv4_mapped
+            if embedded is None:
+                packed = ip.packed
+                # IPv4-compatible ::a.b.c.d, IPv4-translated
+                # ::ffff:0:a.b.c.d and NAT64 64:ff9b::/96 (plus the
+                # local-use 64:ff9b:1::/48) carry the real target in
+                # the last 32 bits, but ipaddress reports the IPv6
+                # form as global even for a private embedded address
+                # (::127.0.0.1, 64:ff9b::a9fe:a9fe). Judge those by
+                # the embedded IPv4, like the mapped form.
+                if (packed[:12] == b"\x00" * 12
+                        or packed[:12] == b"\x00" * 8 + b"\xff\xff\x00\x00"
+                        or packed[:12] == b"\x00d\xff\x9b" + b"\x00" * 8
+                        or packed[:6] == b"\x00d\xff\x9b\x00\x01"):
+                    embedded = ipaddress.IPv4Address(packed[12:])
+            if embedded is not None:
+                return bool(embedded.is_global)
+            if ip in ipaddress.IPv6Network("fec0::/10"):
+                return False  # deprecated site-local; is_global says True
+        return bool(ip.is_global)
     try:
         packed = socket.inet_aton(host)
     except OSError:
