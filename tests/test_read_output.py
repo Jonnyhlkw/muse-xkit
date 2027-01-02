@@ -42,6 +42,14 @@ class ExternalLinksPrivacyTests(unittest.TestCase):
         self.assertEqual(xkit.external_links(text),
                          ["https://github.com/a/b"])
 
+    def test_ipv6_embedded_private_hosts_dropped(self):
+        text = ("a http://[::127.0.0.1]/admin "
+                "b http://[64:ff9b::a9fe:a9fe]/latest/meta-data/ "
+                "c http://[::ffff:0:10.0.0.5]/x "
+                "d https://github.com/a/b")
+        self.assertEqual(xkit.external_links(text),
+                         ["https://github.com/a/b"])
+
     def test_credentials_and_sensitive_params_stripped(self):
         text = ("https://user:hunter2@example.com/path?token=abc123"
                 "&page=2&api_key=xyz#access_token=frag")
